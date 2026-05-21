@@ -67,6 +67,62 @@ TARGET_COL = "y_event_t_plus_60"
 ID_COLS = ["timestamp", "target_time", "station"]
 DROP_FEATURE_COLS = {TARGET_COL, "y_gic_proxy_t_plus_60", "forecast_horizon_min", "split"}
 
+# Feature-view definitions (frozen for experiment matrix)
+# Curated driver-only: 30 physically motivated columns; no redundant lag/roll variants.
+CURATED_DRIVER: list[str] = [
+    # L1 solar wind — IMF
+    "bz_gsm_nT",
+    "bz_gsm_nT_lag30m",
+    "bz_gsm_nT_lag60m",
+    "bz_gsm_nT_rollmin_60m",
+    "bz_south_nT",
+    "bt_nT",
+    # L1 solar wind — plasma
+    "speed_km_s",
+    "speed_km_s_lag60m",
+    "speed_km_s_rollmean_60m",
+    "flow_pressure_nPa",
+    "flow_pressure_nPa_lag30m",
+    "proton_density_n_cc",
+    # Derived coupling functions
+    "newell_phi",
+    "ey_mV_m",
+    # GOES XRS — solar X-ray flux
+    "xrs_xrsb_flux",
+    "xrs_xrsb_flux_lag60m",
+    "xrs_xrsa_flux",
+    "xrs_flux_ratio",
+    # GOES magnetometer — GEO in-situ
+    "gmag_b_gsm_z",
+    "gmag_b_gsm_z_lag30m",
+    "gmag_b_gsm_x",
+    # Swarm LEO — CHAOS residuals (FAC proxy)
+    "swarm_residual_total_b_north_nT",
+    "swarm_residual_total_b_east_nT",
+    # Station geometry
+    "mlt_sin",
+    "mlt_cos",
+    "mlt_hour",
+    "doy_sin",
+    "doy_cos",
+    "sza_deg",
+    "glat_deg",
+]
+
+# Hybrid extra: 10 curated ground-memory columns.
+HYBRID_EXTRA_COLS: list[str] = [
+    "abs_dbdt_nt_per_min",
+    "abs_dbdt_nt_per_min_lag1m",
+    "abs_dbdt_nt_per_min_lag5m",
+    "abs_dbdt_nt_per_min_lag10m",
+    "abs_dbdt_nt_per_min_lag30m",
+    "abs_dbdt_nt_per_min_lag60m",
+    "abs_dbdt_nt_per_min_rollmax_5m",
+    "abs_dbdt_nt_per_min_rollmax_10m",
+    "abs_dbdt_nt_per_min_rollmax_30m",
+    "gic_proxy",
+]
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -85,37 +141,37 @@ def parse_args() -> argparse.Namespace:
         "--n-estimators-grid",
         type=int,
         nargs="+",
-        default=[300, 600],
+        default=[500],
     )
     parser.add_argument(
         "--learning-rate-grid",
         type=float,
         nargs="+",
-        default=[0.03, 0.05],
+        default=[0.05],
     )
     parser.add_argument(
         "--num-leaves-grid",
         type=int,
         nargs="+",
-        default=[31, 63],
+        default=[63],
     )
     parser.add_argument(
         "--min-child-samples-grid",
         type=int,
         nargs="+",
-        default=[50, 200],
+        default=[100],
     )
     parser.add_argument(
         "--subsample-grid",
         type=float,
         nargs="+",
-        default=[0.8, 1.0],
+        default=[0.8],
     )
     parser.add_argument(
         "--colsample-bytree-grid",
         type=float,
         nargs="+",
-        default=[0.8, 1.0],
+        default=[0.8],
     )
     parser.add_argument(
         "--threshold-grid-size",
@@ -128,8 +184,42 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=50,
     )
+    parser.add_argument(
+        "--feature-view",
+        choices=["all", "driver_only", "hybrid"],
+        default="driver_only",
+        help=(
+            "Feature view to use. "
+            "'driver_only' uses 30 curated physics-motivated columns (no ground history). "
+            "'hybrid' adds 10 curated ground-memory columns to driver_only. "
+            "'all' uses all 263 columns from feature_columns.json."
+        ),
+    )
     parser.add_argument("--force", action="store_true", help="Overwrite existing outputs.")
     return parser.parse_args()
+
+
+def apply_feature_view(cols: list[str], feature_view: str) -> list[str]:
+    """Return the feature columns for the requested view.
+
+    Args:
+        cols: Full feature column list from feature_columns.json.
+        feature_view: One of 'all', 'driver_only', or 'hybrid'.
+
+    Returns:
+        driver_only uses the frozen 30-column curated set;
+        hybrid appends 10 curated ground-memory columns; all returns cols as-is.
+    """
+    if feature_view == "all":
+        return cols
+
+    driver_cols = [c for c in CURATED_DRIVER if c in cols]
+
+    if feature_view == "driver_only":
+        return driver_cols
+
+    extra = [c for c in HYBRID_EXTRA_COLS if c in cols]
+    return driver_cols + extra
 
 
 def ensure_dir(path: Path) -> None:
@@ -334,6 +424,8 @@ def main() -> None:
     test_df_pl = load_split(args.input_root / "test.parquet")
 
     feature_cols = load_feature_columns(train_df_pl, args.metadata_root, args.include_station)
+    feature_cols = apply_feature_view(feature_cols, args.feature_view)
+    print(f"Feature view: {args.feature_view}  ({len(feature_cols)} features)")
 
     train_df = train_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
     val_df = val_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
@@ -497,6 +589,7 @@ def main() -> None:
         config_path,
         {
             "model": "lightgbm_main",
+            "feature_view": args.feature_view,
             "selected_params": best_params,
             "selected_threshold": best_threshold,
             "categorical_features": categorical_cols,

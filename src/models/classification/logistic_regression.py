@@ -72,6 +72,67 @@ TARGET_COL = "y_event_t_plus_60"
 ID_COLS = ["timestamp", "target_time", "station"]
 DROP_FEATURE_COLS = {TARGET_COL, "y_gic_proxy_t_plus_60", "forecast_horizon_min", "split"}
 
+# Feature-view definitions (frozen for experiment matrix)
+# Curated driver-only: 30 physically motivated columns; no redundant lag/roll variants.
+# Selection rationale: one representative lag per physical family at the key
+# propagation timescales (30 min, 60 min). Eliminates 178 redundant lag/roll
+# columns that caused OOM at 208 cols × 13M rows.
+CURATED_DRIVER: list[str] = [
+    # L1 solar wind — IMF
+    "bz_gsm_nT",               # primary coupling driver
+    "bz_gsm_nT_lag30m",        # 30-min memory
+    "bz_gsm_nT_lag60m",        # 60-min memory
+    "bz_gsm_nT_rollmin_60m",   # worst southward in past hour
+    "bz_south_nT",             # rectified southward component
+    "bt_nT",                   # total IMF magnitude
+    # L1 solar wind — plasma
+    "speed_km_s",
+    "speed_km_s_lag60m",
+    "speed_km_s_rollmean_60m",
+    "flow_pressure_nPa",
+    "flow_pressure_nPa_lag30m",
+    "proton_density_n_cc",
+    # Derived coupling functions
+    "newell_phi",              # V^(4/3) Bt^(2/3) sin^(8/3)(theta/2)
+    "ey_mV_m",                 # interplanetary electric field proxy
+    # GOES XRS — solar X-ray flux
+    "xrs_xrsb_flux",           # 1-8 Å soft X-ray
+    "xrs_xrsb_flux_lag60m",
+    "xrs_xrsa_flux",           # 0.5-4 Å hard X-ray
+    "xrs_flux_ratio",          # spectral hardness
+    # GOES magnetometer — GEO in-situ
+    "gmag_b_gsm_z",            # Bz in GSM (tail stretching)
+    "gmag_b_gsm_z_lag30m",
+    "gmag_b_gsm_x",            # Bx in GSM (equatorial current sheet)
+    # Swarm LEO — CHAOS-model residuals (FAC proxy)
+    "swarm_residual_total_b_north_nT",
+    "swarm_residual_total_b_east_nT",
+    # Station geometry
+    "mlt_sin",                 # magnetic local time (cyclic encoding)
+    "mlt_cos",
+    "mlt_hour",                # raw MLT (tree splits)
+    "doy_sin",                 # day-of-year seasonality
+    "doy_cos",
+    "sza_deg",                 # solar zenith angle
+    "glat_deg",                # geographic latitude
+]
+
+# Hybrid extra: 10 curated short-window ground-memory columns added on top of
+# CURATED_DRIVER. Window capped at 60 min — strictly shorter than the 60-min
+# forecast horizon, ensuring no leakage.
+HYBRID_EXTRA_COLS: list[str] = [
+    "abs_dbdt_nt_per_min",
+    "abs_dbdt_nt_per_min_lag1m",
+    "abs_dbdt_nt_per_min_lag5m",
+    "abs_dbdt_nt_per_min_lag10m",
+    "abs_dbdt_nt_per_min_lag30m",
+    "abs_dbdt_nt_per_min_lag60m",
+    "abs_dbdt_nt_per_min_rollmax_5m",
+    "abs_dbdt_nt_per_min_rollmax_10m",
+    "abs_dbdt_nt_per_min_rollmax_30m",
+    "gic_proxy",
+]
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -105,8 +166,84 @@ def parse_args() -> argparse.Namespace:
         default=81,
         help="Number of thresholds between 0.10 and 0.90 to test on validation.",
     )
+    parser.add_argument(
+        "--feature-view",
+        choices=["all", "driver_only", "hybrid"],
+        default="driver_only",
+        help=(
+            "Feature view to use. "
+            "'driver_only' uses 30 curated physics-motivated columns (no ground history). "
+            "'hybrid' adds 10 curated ground-memory columns to driver_only. "
+            "'all' uses all 263 columns from feature_columns.json."
+        ),
+    )
+    parser.add_argument(
+        "--train-sample-n",
+        type=int,
+        default=2_000_000,
+        help=(
+            "Max training rows to use (stratified by label). "
+            "Prevents OOM on large datasets. Set to 0 to use all rows."
+        ),
+    )
     parser.add_argument("--force", action="store_true", help="Overwrite existing outputs.")
     return parser.parse_args()
+
+
+def apply_feature_view(cols: list[str], feature_view: str) -> list[str]:
+    """Return the feature columns for the requested view.
+
+    Args:
+        cols: Full feature column list from feature_columns.json.
+        feature_view: One of 'all', 'driver_only', or 'hybrid'.
+
+    Returns:
+        Filtered list: driver_only uses the frozen 30-column curated set;
+        hybrid appends 10 curated ground-memory columns; all returns cols as-is.
+    """
+    if feature_view == "all":
+        return cols
+
+    # driver_only: explicit curated set (intersected with available cols)
+    driver_cols = [c for c in CURATED_DRIVER if c in cols]
+
+    if feature_view == "driver_only":
+        return driver_cols
+
+    # hybrid: curated driver + curated ground-memory extras
+    extra = [c for c in HYBRID_EXTRA_COLS if c in cols]
+    return driver_cols + extra
+
+
+def stratified_sample_train(
+    df: pd.DataFrame, target_col: str, n: int, random_state: int = 42
+) -> pd.DataFrame:
+    """Return a stratified subsample of the training DataFrame.
+
+    Samples proportionally from positive and negative classes to preserve
+    the class ratio. Safe when n >= number of rows (returns full df).
+
+    Args:
+        df: Full training DataFrame.
+        target_col: Binary label column name.
+        n: Maximum number of rows to sample.
+        random_state: Random seed for reproducibility.
+
+    Returns:
+        Subsampled DataFrame with the same class ratio as the input.
+    """
+    if n <= 0 or n >= len(df):
+        return df
+
+    pos = df[df[target_col] == 1]
+    neg = df[df[target_col] == 0]
+    rate = pos.shape[0] / len(df)
+    n_pos = min(int(n * rate), len(pos))
+    n_neg = min(n - n_pos, len(neg))
+
+    sampled_pos = pos.sample(n=n_pos, random_state=random_state)
+    sampled_neg = neg.sample(n=n_neg, random_state=random_state)
+    return pd.concat([sampled_pos, sampled_neg]).sample(frac=1, random_state=random_state).reset_index(drop=True)
 
 
 def ensure_dir(path: Path) -> None:
@@ -341,10 +478,17 @@ def main() -> None:
     test_df_pl = load_split(args.input_root / "test.parquet")
 
     feature_cols = load_feature_columns(train_df_pl, args.metadata_root, args.include_station)
+    feature_cols = apply_feature_view(feature_cols, args.feature_view)
+    print(f"Feature view: {args.feature_view}  ({len(feature_cols)} features)")
 
     train_df = train_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
-    val_df = val_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
-    test_df = test_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
+    val_df   = val_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
+    test_df  = test_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
+
+    if args.train_sample_n > 0 and args.train_sample_n < len(train_df):
+        original_n = len(train_df)
+        train_df = stratified_sample_train(train_df, TARGET_COL, args.train_sample_n)
+        print(f"Training subsample: {len(train_df):,} / {original_n:,} rows (stratified)")
 
     X_train = train_df[feature_cols].copy()
     X_val = val_df[feature_cols].copy()
@@ -474,6 +618,7 @@ def main() -> None:
             "solver": "saga",
             "penalty": "l2",
             "class_weight": "balanced",
+            "feature_view": args.feature_view,
             "selected_C": best_C,
             "selected_threshold": best_threshold,
             "numeric_features": numeric_cols,
