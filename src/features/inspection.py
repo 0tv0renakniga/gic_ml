@@ -8,14 +8,19 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import polars as pl
 
 
 DEFAULT_INPUT_ROOT = Path("data/features/engineered")
 DEFAULT_OUTPUT_DIR = Path("data/figures/features")
 
+FORECAST_HORIZON_MIN = 60
+CLASSIFICATION_TARGET = "y_event_t_plus_60"
+REGRESSION_TARGET = "y_gic_proxy_t_plus_60"
+
 ALLOWED_TARGET_COLS = {
-    "y_event_t_plus_60",
-    "y_gic_proxy_t_plus_60",
+    CLASSIFICATION_TARGET,
+    REGRESSION_TARGET,
     "target_time",
     "forecast_horizon_min",
 }
@@ -27,12 +32,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
-    parser.add_argument(
-        "--months",
-        nargs="*",
-        default=None,
-        help="Optional YYYYMM filters.",
-    )
+    parser.add_argument("--months", nargs="*", default=None, help="Optional YYYYMM filters.")
     parser.add_argument(
         "--event-threshold",
         type=float,
@@ -50,76 +50,214 @@ def discover_files(input_root: Path, months: list[str] | None) -> list[Path]:
     return files
 
 
-def load_features(files: list[Path]) -> pd.DataFrame:
+def scan_features(files: list[Path]) -> pl.LazyFrame:
     if not files:
         raise FileNotFoundError("No engineered feature parquet files found.")
-    out = pd.concat([pd.read_parquet(path) for path in files], ignore_index=True)
-    out["timestamp"] = pd.to_datetime(out["timestamp"], utc=True, errors="coerce")
-    if "target_time" in out.columns:
-        out["target_time"] = pd.to_datetime(out["target_time"], utc=True, errors="coerce")
-    out = out.dropna(subset=["timestamp", "station"]).copy()
-    out["station"] = out["station"].astype(str).str.upper()
-    out["month"] = out["timestamp"].dt.strftime("%Y-%m")
-    out["year"] = out["timestamp"].dt.year.astype("Int16")
-    out = out.sort_values(["station", "timestamp"]).reset_index(drop=True)
-    return out
 
+    lfs = []
+    for path in files:
+        lf = pl.scan_parquet(str(path))
+        schema = set(lf.collect_schema().names())
 
-def derive_magnetic_lat_band(df: pd.DataFrame) -> pd.DataFrame:
-    if "mcolat_deg" in df.columns:
-        mlat = 90.0 - pd.to_numeric(df["mcolat_deg"], errors="coerce")
-    elif "glat_deg" in df.columns:
-        mlat = pd.to_numeric(df["glat_deg"], errors="coerce")
+        if "timestamp" not in schema or "station" not in schema:
+            raise ValueError(f"Missing required columns in {path}")
+
+        exprs = [
+            pl.col("timestamp").cast(pl.Datetime(time_unit="us", time_zone="UTC"), strict=False).alias("timestamp"),
+            pl.col("station").cast(pl.Utf8, strict=False).str.to_uppercase().alias("station"),
+        ]
+        if "target_time" in schema:
+            exprs.append(
+                pl.col("target_time").cast(pl.Datetime(time_unit="us", time_zone="UTC"), strict=False).alias("target_time")
+            )
+
+        lfs.append(
+            lf.with_columns(exprs).filter(
+                pl.col("timestamp").is_not_null() & pl.col("station").is_not_null()
+            )
+        )
+
+    lf = pl.concat(lfs, how="diagonal_relaxed")
+
+    schema = set(lf.collect_schema().names())
+    extra_exprs = [
+        pl.col("timestamp").dt.strftime("%Y-%m").alias("month"),
+        pl.col("timestamp").dt.year().cast(pl.Int16).alias("year"),
+    ]
+    if "yyyymm" not in schema:
+        extra_exprs.append(pl.col("timestamp").dt.strftime("%Y%m").alias("yyyymm"))
+
+    if "mcolat_deg" in schema:
+        extra_exprs.append((pl.lit(90.0) - pl.col("mcolat_deg").cast(pl.Float64, strict=False)).alias("magnetic_lat_deg"))
+    elif "glat_deg" in schema:
+        extra_exprs.append(pl.col("glat_deg").cast(pl.Float64, strict=False).alias("magnetic_lat_deg"))
     else:
-        mlat = pd.Series(np.nan, index=df.index)
-    df["magnetic_lat_deg"] = mlat
-    bins = [-90, -60, -30, 0, 30, 60, 90]
-    labels = ["[-90,-60)", "[-60,-30)", "[-30,0)", "[0,30)", "[30,60)", "[60,90]"]
-    df["magnetic_lat_band"] = pd.cut(df["magnetic_lat_deg"], bins=bins, labels=labels, include_lowest=True)
-    return df
+        extra_exprs.append(pl.lit(None).cast(pl.Float64).alias("magnetic_lat_deg"))
+
+    lf = lf.with_columns(extra_exprs)
+
+    lf = lf.with_columns(
+        pl.when(pl.col("magnetic_lat_deg").is_null())
+        .then(None)
+        .when(pl.col("magnetic_lat_deg") < -60)
+        .then(pl.lit("[-90,-60)"))
+        .when(pl.col("magnetic_lat_deg") < -30)
+        .then(pl.lit("[-60,-30)"))
+        .when(pl.col("magnetic_lat_deg") < 0)
+        .then(pl.lit("[-30,0)"))
+        .when(pl.col("magnetic_lat_deg") < 30)
+        .then(pl.lit("[0,30)"))
+        .when(pl.col("magnetic_lat_deg") < 60)
+        .then(pl.lit("[30,60)"))
+        .otherwise(pl.lit("[60,90]"))
+        .alias("magnetic_lat_band")
+    )
+
+    return lf.sort(["station", "timestamp"])
 
 
-def duplicate_key_check(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    dupes = df[df.duplicated(subset=["station", "timestamp"], keep=False)]
+def duplicate_key_check(lf: pl.LazyFrame) -> tuple[pl.DataFrame, dict]:
+    dup_keys = (
+        lf.group_by(["station", "timestamp"])
+        .agg(pl.len().alias("n_rows"))
+        .filter(pl.col("n_rows") > 1)
+    )
+
+    dupes = (
+        lf.join(dup_keys.select(["station", "timestamp"]), on=["station", "timestamp"], how="inner")
+        .collect(engine="streaming")
+    )
+
     report = {
         "check": "duplicate_station_timestamp",
-        "status": "pass" if dupes.empty else "fail",
-        "details": f"duplicate_rows={len(dupes)}",
+        "status": "pass" if dupes.is_empty() else "fail",
+        "details": f"duplicate_rows={dupes.height}",
     }
     return dupes, report
 
 
-def target_time_check(df: pd.DataFrame) -> dict:
-    if "target_time" not in df.columns:
-        return {"check": "target_time_after_timestamp", "status": "fail", "details": "target_time missing"}
-    bad = ~(df["target_time"] > df["timestamp"])
+def exact_target_horizon_check(lf: pl.LazyFrame) -> dict:
+    schema = set(lf.collect_schema().names())
+    if "target_time" not in schema:
+        return {"check": "exact_target_horizon_60m", "status": "fail", "details": "target_time missing"}
+
+    bad = (
+        lf.select(
+            (
+                (
+                    (pl.col("target_time").cast(pl.Int64) - pl.col("timestamp").cast(pl.Int64))
+                    / 1_000_000
+                    / 60
+                )
+                .ne(FORECAST_HORIZON_MIN)
+                | pl.col("target_time").is_null()
+            )
+            .sum()
+            .alias("invalid_rows")
+        )
+        .collect(engine="streaming")
+        .item()
+    )
+
     return {
-        "check": "target_time_after_timestamp",
-        "status": "pass" if int(bad.sum()) == 0 else "fail",
-        "details": f"invalid_rows={int(bad.sum())}",
+        "check": "exact_target_horizon_60m",
+        "status": "pass" if int(bad) == 0 else "fail",
+        "details": f"invalid_rows={int(bad)}",
     }
 
 
-def lag_rolling_check(df: pd.DataFrame) -> dict:
-    lag_cols = [c for c in df.columns if re.search(r"_lag\d+m$", c)]
-    roll_cols = [c for c in df.columns if re.search(r"_roll(mean|std|min|max|absmax)_\d+m$", c)]
-    problems = []
+def forecast_horizon_column_check(lf: pl.LazyFrame) -> dict:
+    schema = set(lf.collect_schema().names())
+    if "forecast_horizon_min" not in schema:
+        return {"check": "forecast_horizon_column", "status": "warn", "details": "forecast_horizon_min missing"}
+
+    bad = (
+        lf.select(
+            (
+                pl.col("forecast_horizon_min")
+                .cast(pl.Int64, strict=False)
+                .ne(FORECAST_HORIZON_MIN)
+                .fill_null(True)
+                .sum()
+            ).alias("invalid_rows")
+        )
+        .collect(engine="streaming")
+        .item()
+    )
+
+    return {
+        "check": "forecast_horizon_column",
+        "status": "pass" if int(bad) == 0 else "fail",
+        "details": f"invalid_rows={int(bad)}",
+    }
+
+
+def label_consistency_check(lf: pl.LazyFrame, fallback_threshold: float) -> dict:
+    schema = set(lf.collect_schema().names())
+    if REGRESSION_TARGET not in schema or CLASSIFICATION_TARGET not in schema:
+        return {
+            "check": "label_consistency_cls_vs_reg",
+            "status": "warn",
+            "details": "classification or regression target missing",
+        }
+
+    tmp = (
+        lf.with_columns(
+            pl.col(REGRESSION_TARGET).cast(pl.Float64, strict=False).alias("_reg"),
+            pl.col(CLASSIFICATION_TARGET).cast(pl.Boolean, strict=False).alias("_cls"),
+        )
+        .with_columns((pl.col("_reg") >= fallback_threshold).alias("_expected"))
+        .with_columns(
+            (
+                pl.col("_reg").is_not_null()
+                & pl.col("_cls").is_not_null()
+            ).alias("_comparable")
+        )
+    )
+
+    result = (
+        tmp.select(
+            pl.col("_comparable").sum().alias("comparable_rows"),
+            (
+                (pl.col("_cls") != pl.col("_expected")) & pl.col("_comparable")
+            ).sum().alias("mismatches"),
+        )
+        .collect(engine="streaming")
+        .to_dicts()[0]
+    )
+
+    mismatches = int(result["mismatches"])
+    comparable_rows = int(result["comparable_rows"])
+
+    return {
+        "check": "label_consistency_cls_vs_reg",
+        "status": "pass" if mismatches == 0 else "fail",
+        "details": f"comparable_rows={comparable_rows}, mismatches={mismatches}",
+    }
+
+
+def lag_rolling_check(lf: pl.LazyFrame) -> dict:
+    schema = lf.collect_schema().names()
+    lag_cols = [c for c in schema if re.search(r"_lag\d+m$", c)]
+    roll_cols = [c for c in schema if re.search(r"_roll(mean|std|min|max|absmax)_\d+m$", c)]
+
+    materialized = lf.select(["station", "timestamp"] + lag_cols + roll_cols).collect(engine="streaming").to_pandas()
+    problems: list[str] = []
 
     for col in lag_cols:
         m = re.search(r"_lag(\d+)m$", col)
         if not m:
             continue
         lag = int(m.group(1))
-        probe = df.groupby("station")[col].apply(lambda s: s.head(lag).notna().sum())
+        probe = materialized.groupby("station")[col].apply(lambda s: s.head(lag).notna().sum())
         bad = int((probe > 0).sum())
         if bad > 0:
             problems.append(f"{col}:stations_with_nonnull_in_first_{lag}={bad}")
 
-    # Past-only rolling built from shifted history should be NaN at first row per station.
     for col in roll_cols:
-        first_nonnull = df.groupby("station")[col].nth(0).notna().sum()
-        if int(first_nonnull) > 0:
-            problems.append(f"{col}:first_row_nonnull_stations={int(first_nonnull)}")
+        first_nonnull = int(materialized.groupby("station")[col].nth(0).notna().sum())
+        if first_nonnull > 0:
+            problems.append(f"{col}:first_row_nonnull_stations={first_nonnull}")
 
     return {
         "check": "lag_rolling_past_only_heuristic",
@@ -128,15 +266,18 @@ def lag_rolling_check(df: pd.DataFrame) -> dict:
     }
 
 
-def suspicious_column_name_check(df: pd.DataFrame) -> dict:
-    bad_hits = []
-    for col in df.columns:
+def suspicious_column_name_check(lf: pl.LazyFrame) -> dict:
+    schema = lf.collect_schema().names()
+    bad_hits: list[str] = []
+
+    for col in schema:
         low = col.lower()
         if any(tok in low for tok in ["future", "lead", "t_plus", "target"]):
             if col not in ALLOWED_TARGET_COLS:
                 bad_hits.append(col)
         if "center" in low and "roll" in low:
             bad_hits.append(col)
+
     bad_hits = sorted(set(bad_hits))
     return {
         "check": "suspicious_column_names",
@@ -145,7 +286,8 @@ def suspicious_column_name_check(df: pd.DataFrame) -> dict:
     }
 
 
-def feature_missingness_summary(df: pd.DataFrame) -> pd.DataFrame:
+def feature_missingness_summary(lf: pl.LazyFrame) -> pl.DataFrame:
+    schema = lf.collect_schema().names()
     source_map = {
         "omni": ["bz_", "by_", "bx_", "bt_", "speed_", "flow_", "proton_", "newell_", "ey_", "omni_"],
         "goes_xrs": ["xrs_", "xrsa_", "xrsb_"],
@@ -154,109 +296,149 @@ def feature_missingness_summary(df: pd.DataFrame) -> pd.DataFrame:
         "supermag": ["db", "gic_proxy", "abs_dbdt", "horizontal_perturbation"],
         "time_context": ["ut_", "doy_", "mlt_", "time_since_"],
     }
-    rows = []
+
+    parts: list[pl.DataFrame] = []
     for group, prefixes in source_map.items():
-        cols = [c for c in df.columns if any(c.startswith(p) for p in prefixes)]
+        cols = [c for c in schema if any(c.startswith(p) for p in prefixes)]
         if not cols:
             continue
-        for (station, month), g in df.groupby(["station", "month"]):
-            mean_missing = float(g[cols].isna().mean().mean())
-            rows.append(
-                {
-                    "station": station,
-                    "month": month,
-                    "source_group": group,
-                    "n_columns": len(cols),
-                    "mean_missing_frac": mean_missing,
-                }
+
+        miss_exprs = [pl.col(c).is_null().cast(pl.Float64) for c in cols]
+        group_df = (
+            lf.group_by(["station", "month"])
+            .agg([
+                pl.len().alias("rows"),
+                pl.mean_horizontal(*miss_exprs).mean().alias("mean_missing_frac"),
+            ])
+            .with_columns(
+                pl.lit(group).alias("source_group"),
+                pl.lit(len(cols)).alias("n_columns"),
             )
-    if not rows:
-        return pd.DataFrame(columns=["station", "month", "mean_missing_frac", "source_group", "n_columns"])
-    return pd.DataFrame(rows).sort_values(["source_group", "station", "month"]).reset_index(drop=True)
+            .select(["station", "month", "source_group", "n_columns", "mean_missing_frac"])
+            .collect(engine="streaming")
+        )
+        parts.append(group_df)
+
+    if not parts:
+        return pl.DataFrame(
+            schema={
+                "station": pl.Utf8,
+                "month": pl.Utf8,
+                "source_group": pl.Utf8,
+                "n_columns": pl.Int64,
+                "mean_missing_frac": pl.Float64,
+            }
+        )
+
+    return pl.concat(parts, how="vertical").sort(["source_group", "station", "month"])
 
 
-def event_rate_tables(df: pd.DataFrame, fallback_threshold: float) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    if "y_event_t_plus_60" in df.columns:
-        event = df["y_event_t_plus_60"].astype("boolean")
+def event_rate_tables(lf: pl.LazyFrame, fallback_threshold: float) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    schema = set(lf.collect_schema().names())
+
+    if CLASSIFICATION_TARGET in schema:
+        event_expr = pl.col(CLASSIFICATION_TARGET).cast(pl.Float64, strict=False).alias("is_event")
     else:
-        event = (pd.to_numeric(df["y_gic_proxy_t_plus_60"], errors="coerce") >= fallback_threshold).astype("boolean")
+        event_expr = (pl.col(REGRESSION_TARGET).cast(pl.Float64, strict=False) >= fallback_threshold).cast(pl.Float64).alias("is_event")
 
-    tmp = df.copy()
-    tmp["is_event"] = event
+    tmp = lf.with_columns(event_expr)
+
     station_month = (
-        tmp.groupby(["station", "month"], as_index=False)
-        .agg(rows=("timestamp", "size"), event_rate=("is_event", "mean"))
-        .sort_values(["station", "month"])
-        .reset_index(drop=True)
+        tmp.group_by(["station", "month"])
+        .agg(pl.len().alias("rows"), pl.col("is_event").mean().alias("event_rate"))
+        .sort(["station", "month"])
+        .collect(engine="streaming")
     )
     by_month = (
-        tmp.groupby("month", as_index=False)
-        .agg(rows=("timestamp", "size"), event_rate=("is_event", "mean"))
-        .sort_values("month")
-        .reset_index(drop=True)
+        tmp.group_by("month")
+        .agg(pl.len().alias("rows"), pl.col("is_event").mean().alias("event_rate"))
+        .sort("month")
+        .collect(engine="streaming")
     )
     by_station = (
-        tmp.groupby("station", as_index=False)
-        .agg(rows=("timestamp", "size"), event_rate=("is_event", "mean"))
-        .sort_values("station")
-        .reset_index(drop=True)
+        tmp.group_by("station")
+        .agg(pl.len().alias("rows"), pl.col("is_event").mean().alias("event_rate"))
+        .sort("station")
+        .collect(engine="streaming")
     )
     return station_month, by_month, by_station
 
 
-def target_distribution_summary(df: pd.DataFrame) -> pd.DataFrame:
-    cols = [c for c in ["y_gic_proxy_t_plus_60", "gic_proxy", "abs_dbdt_nt_per_min"] if c in df.columns]
+def target_distribution_summary(lf: pl.LazyFrame) -> pl.DataFrame:
+    schema = set(lf.collect_schema().names())
+    cols = [c for c in [REGRESSION_TARGET, "gic_proxy", "abs_dbdt_nt_per_min"] if c in schema]
+
     rows = []
     for col in cols:
-        s = pd.to_numeric(df[col], errors="coerce")
-        rows.append(
-            {
-                "column": col,
-                "count": int(s.count()),
-                "missing_frac": float(s.isna().mean()),
-                "mean": s.mean(),
-                "std": s.std(),
-                "p50": s.quantile(0.50),
-                "p90": s.quantile(0.90),
-                "p95": s.quantile(0.95),
-                "p99": s.quantile(0.99),
-                "max": s.max(),
-            }
+        row = (
+            lf.select(
+                pl.col(col).cast(pl.Float64, strict=False).count().alias("count"),
+                pl.col(col).cast(pl.Float64, strict=False).is_null().mean().alias("missing_frac"),
+                pl.col(col).cast(pl.Float64, strict=False).mean().alias("mean"),
+                pl.col(col).cast(pl.Float64, strict=False).std().alias("std"),
+                pl.col(col).cast(pl.Float64, strict=False).quantile(0.50).alias("p50"),
+                pl.col(col).cast(pl.Float64, strict=False).quantile(0.90).alias("p90"),
+                pl.col(col).cast(pl.Float64, strict=False).quantile(0.95).alias("p95"),
+                pl.col(col).cast(pl.Float64, strict=False).quantile(0.99).alias("p99"),
+                pl.col(col).cast(pl.Float64, strict=False).max().alias("max"),
+            )
+            .collect(engine="streaming")
+            .to_dicts()[0]
         )
-    return pd.DataFrame(rows)
+        row["column"] = col
+        rows.append(row)
+
+    if not rows:
+        return pl.DataFrame()
+
+    return pl.DataFrame(rows).select(
+        ["column", "count", "missing_frac", "mean", "std", "p50", "p90", "p95", "p99", "max"]
+    )
 
 
-def candidate_split_summary(df: pd.DataFrame) -> pd.DataFrame:
-    tmp = df.copy()
-    if "y_event_t_plus_60" in tmp.columns:
-        tmp["is_event"] = tmp["y_event_t_plus_60"].astype("boolean")
+def candidate_split_summary(lf: pl.LazyFrame, fallback_threshold: float) -> pl.DataFrame:
+    schema = set(lf.collect_schema().names())
+    if CLASSIFICATION_TARGET in schema:
+        event_expr = pl.col(CLASSIFICATION_TARGET).cast(pl.Float64, strict=False).alias("is_event")
     else:
-        tmp["is_event"] = pd.to_numeric(tmp["y_gic_proxy_t_plus_60"], errors="coerce") >= 2.0
+        event_expr = (pl.col(REGRESSION_TARGET).cast(pl.Float64, strict=False) >= fallback_threshold).cast(pl.Float64).alias("is_event")
 
     yearly = (
-        tmp.groupby("year", as_index=False)
+        lf.with_columns(event_expr)
+        .group_by("year")
         .agg(
-            rows=("timestamp", "size"),
-            n_stations=("station", "nunique"),
-            event_rate=("is_event", "mean"),
-            target_mean=("y_gic_proxy_t_plus_60", "mean"),
-            target_p95=("y_gic_proxy_t_plus_60", lambda s: pd.to_numeric(s, errors="coerce").quantile(0.95)),
-            min_time=("timestamp", "min"),
-            max_time=("timestamp", "max"),
+            pl.len().alias("rows"),
+            pl.col("station").n_unique().alias("n_stations"),
+            pl.col("is_event").mean().alias("event_rate"),
+            pl.col(REGRESSION_TARGET).cast(pl.Float64, strict=False).mean().alias("target_mean"),
+            pl.col(REGRESSION_TARGET).cast(pl.Float64, strict=False).quantile(0.95).alias("target_p95"),
+            pl.col("timestamp").min().alias("min_time"),
+            pl.col("timestamp").max().alias("max_time"),
         )
-        .sort_values("year")
-        .reset_index(drop=True)
+        .sort("year")
+        .collect(engine="streaming")
     )
-    years = yearly["year"].dropna().astype(int).tolist()
-    yearly["suggested_split"] = "train"
-    if len(years) >= 3:
-        yearly.loc[yearly["year"] == years[-2], "suggested_split"] = "val"
-        yearly.loc[yearly["year"] == years[-1], "suggested_split"] = "test"
-    elif len(years) == 2:
-        yearly.loc[yearly["year"] == years[-1], "suggested_split"] = "test"
-    else:
-        yearly["suggested_split"] = "insufficient_history"
-    return yearly
+
+    if yearly.is_empty():
+        return yearly.with_columns(pl.lit("insufficient_history").alias("suggested_split"))
+
+    years = yearly["year"].drop_nulls().to_list()
+    suggested = []
+    for y in yearly["year"].to_list():
+        if y is None:
+            suggested.append("insufficient_history")
+        elif len(years) >= 3 and y == years[-1]:
+            suggested.append("test")
+        elif len(years) >= 3 and y == years[-2]:
+            suggested.append("val")
+        elif len(years) >= 2 and y == years[-1]:
+            suggested.append("test")
+        elif len(years) == 1:
+            suggested.append("insufficient_history")
+        else:
+            suggested.append("train")
+
+    return yearly.with_columns(pl.Series("suggested_split", suggested))
 
 
 def plot_event_rate_by_month(by_month: pd.DataFrame, output_dir: Path) -> None:
@@ -312,9 +494,9 @@ def plot_feature_missingness_heatmap(miss: pd.DataFrame, output_dir: Path) -> No
 
 
 def plot_target_distribution(df: pd.DataFrame, output_dir: Path) -> None:
-    if "y_gic_proxy_t_plus_60" not in df.columns:
+    if REGRESSION_TARGET not in df.columns:
         return
-    s = pd.to_numeric(df["y_gic_proxy_t_plus_60"], errors="coerce").dropna()
+    s = pd.to_numeric(df[REGRESSION_TARGET], errors="coerce").dropna()
     if s.empty:
         return
     s = s.clip(lower=s.quantile(0.01), upper=s.quantile(0.999))
@@ -351,24 +533,37 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     files = discover_files(args.input_root, args.months)
-    df = load_features(files)
-    df = derive_magnetic_lat_band(df)
+    lf = scan_features(files)
 
-    dupes, dupes_check = duplicate_key_check(df)
-    tcheck = target_time_check(df)
-    lagcheck = lag_rolling_check(df)
-    suspicious = suspicious_column_name_check(df)
-    split_summary = candidate_split_summary(df)
+    dupes, dupes_check = duplicate_key_check(lf)
+    horizon_check = exact_target_horizon_check(lf)
+    forecast_col_check = forecast_horizon_column_check(lf)
+    label_check = label_consistency_check(lf, args.event_threshold)
+    lagcheck = lag_rolling_check(lf)
+    suspicious = suspicious_column_name_check(lf)
+
+    split_summary_pl = candidate_split_summary(lf, args.event_threshold)
+    split_summary = split_summary_pl.to_pandas()
+
     split_check = {
         "check": "candidate_split_coverage",
         "status": "pass" if (split_summary["suggested_split"] == "test").any() else "warn",
-        "details": f"years={','.join(split_summary['year'].astype(str).tolist())}",
+        "details": f"years={','.join(split_summary['year'].astype(str).tolist())}" if not split_summary.empty else "years=",
     }
-    leakage_report = pd.DataFrame([dupes_check, tcheck, lagcheck, suspicious, split_check])
 
-    missingness = feature_missingness_summary(df)
-    event_station_month, event_by_month, event_by_station = event_rate_tables(df, args.event_threshold)
-    target_summary = target_distribution_summary(df)
+    leakage_report = pd.DataFrame(
+        [dupes_check, horizon_check, forecast_col_check, label_check, lagcheck, suspicious, split_check]
+    )
+
+    missingness_pl = feature_missingness_summary(lf)
+    event_station_month_pl, event_by_month_pl, event_by_station_pl = event_rate_tables(lf, args.event_threshold)
+    target_summary_pl = target_distribution_summary(lf)
+
+    missingness = missingness_pl.to_pandas()
+    event_station_month = event_station_month_pl.to_pandas()
+    event_by_month = event_by_month_pl.to_pandas()
+    event_by_station = event_by_station_pl.to_pandas()
+    target_summary = target_summary_pl.to_pandas() if target_summary_pl.height > 0 else pd.DataFrame()
 
     missingness.to_csv(args.output_dir / "feature_missingness_summary.csv", index=False)
     event_station_month.to_csv(args.output_dir / "event_rate_by_station_month.csv", index=False)
@@ -376,21 +571,34 @@ def main() -> None:
     split_summary.to_csv(args.output_dir / "candidate_split_summary.csv", index=False)
     leakage_report.to_csv(args.output_dir / "leakage_check_report.csv", index=False)
 
-    if not dupes.empty:
-        dupes.to_csv(args.output_dir / "duplicate_station_timestamp_rows.csv", index=False)
+    if not dupes.is_empty():
+        dupes.write_csv(args.output_dir / "duplicate_station_timestamp_rows.csv")
 
     plot_event_rate_by_month(event_by_month, args.output_dir)
     plot_event_rate_by_station(event_by_station, args.output_dir)
     plot_feature_missingness_heatmap(missingness, args.output_dir)
-    plot_target_distribution(df, args.output_dir)
+    full_df_for_plot = lf.select(["timestamp", "station", REGRESSION_TARGET]).collect(engine="streaming").to_pandas()
+    plot_target_distribution(full_df_for_plot, args.output_dir)
     plot_split_timeline(split_summary, args.output_dir)
 
-    print(f"Loaded rows: {len(df):,}")
-    print(f"Stations: {df['station'].nunique():,}")
-    print(f"Time span: {df['timestamp'].min()} -> {df['timestamp'].max()}")
+    summary = (
+        lf.select(
+            pl.len().alias("rows"),
+            pl.col("station").n_unique().alias("stations"),
+            pl.col("timestamp").min().alias("min_time"),
+            pl.col("timestamp").max().alias("max_time"),
+        )
+        .collect(engine="streaming")
+        .to_dicts()[0]
+    )
+
+    print(f"Loaded rows: {summary['rows']:,}")
+    print(f"Stations: {summary['stations']:,}")
+    print(f"Time span: {summary['min_time']} -> {summary['max_time']}")
     print(f"Leakage checks written to: {args.output_dir / 'leakage_check_report.csv'}")
     print(f"Output written to: {args.output_dir}")
 
 
 if __name__ == "__main__":
     main()
+

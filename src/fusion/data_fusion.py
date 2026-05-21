@@ -16,7 +16,7 @@ DEFAULT_GOES_MAG_ROOT = Path("data/preprocessed/goes_mag")
 DEFAULT_SWARM_ROOT = Path("data/preprocessed/swarm_chaos")
 DEFAULT_OUTPUT_ROOT = Path("data/fused/station_time_master")
 
-SUPERMAG_FILE_RE = re.compile(r"supermag_([A-Z0-9]{3})_(\d{6})\.parquet$")
+SUPERMAG_FILE_RE = re.compile(r"supermag_[A-Z0-9]{3}_(\d{6})\.parquet$")
 OMNI_FILE_RE = re.compile(r"omni_(\d{6})\.parquet$")
 GOES_FILE_RE = re.compile(r".*_(\d{6})\.parquet$")
 SWARM_FILE_RE = re.compile(r"swarm_[A-Z]_(\d{6})_1min_chaos\.parquet$")
