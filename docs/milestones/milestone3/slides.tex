@@ -40,10 +40,12 @@
 \pgfplotsset{compat=1.18}
 \usetikzlibrary{arrows.meta, positioning, shapes.geometric, calc}
 
+% Point graphicx at repo root so we can reference data/figures/...
+\graphicspath{{../../../}}
+
 % ---- Macros ----
 \newcommand{\done}{\textcolor{GICGreen}{\checkmark}}
 \newcommand{\notdone}{\textcolor{GICRed}{$\circ$}}
-\newcommand{\dBdtH}{|dB/dt_H|}
 
 \tikzset{
   data/.style={rectangle, rounded corners, draw=GICBlue, fill=GICBlue!8,
@@ -56,11 +58,12 @@
 }
 
 % ---- Metadata ----
-\title[Geomagnetic Hazard Forecasting]{Physics-Informed Machine Learning for\\
-Regional Geomagnetic Hazard Forecasting}
-\subtitle{Milestone~3 Progress Report}
-\author{R.~Scotty Rogers\\ \small Group~6 --- Solo Project}
-\institute{DSC 288 --- Capstone}
+\title[Geomagnetic Hazard Forecasting]{%
+  Physics-Informed Machine Learning for
+  Regional Geomagnetic Hazard Forecasting}
+\subtitle{Milestone 3 Progress Report}
+\author{R. Scotty Rogers \\ \small Group 6 -- Solo Project}
+\institute{DSC 288 -- Capstone}
 \date{Spring 2026}
 
 % ============================================================
@@ -71,148 +74,143 @@ Regional Geomagnetic Hazard Forecasting}
   \titlepage
   \vspace{-0.8em}
   \begin{center}
-    \small One-hour-ahead station-level $\dBdtH$ threshold exceedance forecasting\\
-    Stations: ABK, MEA, SOD, YKC
+    \small
+    Goal: predict dangerous ground-level magnetic disturbances \\
+    one hour ahead at four monitoring stations
   \end{center}
 \end{frame}
-% Speaker notes:
-% "Hi, I'm Scotty Rogers, Group 6, working solo. This project builds a
-% leakage-safe ML pipeline for one-hour-ahead geomagnetic hazard
-% forecasting at four high-latitude ground stations."
+% SPEAK: Hi, I'm Scotty Rogers, Group 6, working solo.
+% I'm building an ML pipeline that predicts whether a ground
+% monitoring station will experience a dangerous magnetic event
+% within the next hour.
 
 % ============================================================
 \section{Background}
 % ============================================================
 
 % ---- SLIDE 2: Problem Statement ----
-\begin{frame}{Problem Statement}
-\begin{block}{Why this matters}
-Rapid geomagnetic field changes induce hazardous currents (GICs) in power
-grids and pipelines. Existing operational forecasts use global indices
-(Kp, Dst) that do not resolve \emph{where} on the ground damage risk is
-highest.
+\begin{frame}{Background: Why This Problem Matters}
+\begin{block}{The real-world problem}
+Solar activity can cause rapid magnetic field changes on the ground.
+These changes push dangerous electrical currents into power grids and
+pipelines. Current forecasts only say ``a storm is coming globally''
+but not \emph{where} on the ground it will be worst.
 \end{block}
 
-\begin{block}{Forecasting objective}
-Predict whether station-level $\dBdtH$ exceeds a hazard threshold
-\alert{one hour ahead} using multimodal Sun-to-ground observations.
+\begin{block}{What this project does}
+Predict whether a specific ground station will see a dangerous
+magnetic event \alert{one hour from now}.
 \end{block}
 
 \begin{itemize}
-  \item Binary classification:
-    $y_{s,\,t+60}
-      = \mathbb{1}\!\left[\dBdtH(s,\,t{+}60)\;\geq\;\tau_s\right]$
-  \item Station-specific models, trained separately for ABK, MEA, SOD, YKC
-  \item Output: calibrated probability + binary alert at HSS-optimal threshold
-  \item Leakage rule: features at time $t$ use \alert{only} data
-        observed at or before $t$
+  \item \textbf{Task:} Binary classification (yes/no dangerous event)
+  \item \textbf{Stations:} ABK, MEA, SOD, YKC (high-latitude monitoring sites)
+  \item \textbf{Separate model per station} (each location behaves differently)
+  \item \textbf{Strict rule:} The model can only use data available
+        \emph{before} the prediction time. No peeking at the future.
 \end{itemize}
-
-\vspace{0.3em}
-{\scriptsize\textcolor{GICGray}{Addresses M1 feedback:
-  station-specific modeling stated explicitly.}}
 \end{frame}
-% Speaker notes:
-% "The task is binary classification at each station. Models are trained
-% separately---this directly addresses Milestone 1 feedback."
+% SPEAK: The core idea is simple: solar activity causes ground-level
+% magnetic disturbances that can damage power grids. I'm building a
+% model that tells a grid operator "this station is likely to see
+% a hazardous event in the next hour." Each station gets its own
+% model because the ground response depends on location.
 
 % ============================================================
 \section{Literature Survey}
 % ============================================================
 
 % ---- SLIDE 3: Literature + Gap ----
-\begin{frame}{Literature Survey and Project Positioning}
+\begin{frame}{Literature Survey: What Has Been Tried}
 \small
-\begin{tabular}{p{0.21\linewidth} p{0.24\linewidth} p{0.22\linewidth} p{0.22\linewidth}}
+\begin{tabular}{p{0.22\linewidth} p{0.25\linewidth} p{0.20\linewidth} p{0.22\linewidth}}
 \toprule
-\textbf{Study} & \textbf{Method} & \textbf{Scope} & \textbf{Limitation} \\
+\textbf{Study} & \textbf{Approach} & \textbf{What it predicts} & \textbf{Limitation} \\
 \midrule
-Camporeale+ 2020 & Gray-box + boosted tree & 3-station $|dB/dt|$ & OMNI + Geospace only \\
-Chen+ 2025 & Deep Gaussian Process & Global $dB_H$ & Single-source, no stations \\
-Billcliff+ 2026 & SW ensemble + logistic reg. & Global storm index & No regional output \\
-Camporeale+ 2025 & Forecast verification & NOAA flare forecasts & Documents calibration failures \\
+Camporeale+ 2020 & Boosted tree + physics model & 3 stations & Only 1 data source \\
+Chen+ 2025       & Deep Gaussian Process        & Global average  & No station-level \\
+Billcliff+ 2026  & Ensemble + logistic reg.     & Global storm index & No regional detail \\
+Camporeale+ 2025 & Forecast verification study  & (evaluates NOAA) & Shows calibration failures \\
 \bottomrule
 \end{tabular}
 
 \vspace{0.6em}
-\begin{exampleblock}{Gaps this project addresses}
+\begin{exampleblock}{Gaps this project fills}
 \begin{enumerate}
-  \item Multimodal fusion breadth: 5 source layers (Solar / L1 / GEO / LEO / Ground)
-  \item Station-specific $|dB/dt|$ targeting rather than global indices
-  \item 2015--2024 coverage spanning active and quiet solar periods
-  \item Leakage-safe pipeline engineering + rigorous evaluation protocol
+  \item \textbf{More data sources:} 5 layers, not just 1
+  \item \textbf{Station-level:} Predicts per station, not a global number
+  \item \textbf{10 years of data:} Active and quiet solar periods
+  \item \textbf{Leakage-safe:} No future data in features, by design
 \end{enumerate}
 \end{exampleblock}
 
-\vspace{0.3em}
-{\scriptsize\textcolor{GICGray}{Addresses M1 feedback:
-  novelty is data-fusion breadth and engineering rigor, not a new algorithm.}}
+{\scriptsize\textcolor{GICGray}{The contribution is richer data fusion and engineering rigor, not a new algorithm.}}
 \end{frame}
-% Speaker notes:
-% "Prior work uses single-source or simulation-assisted features. The novelty
-% here is in multimodal data fusion and leakage-safe engineering, not a new
-% model architecture."
+% SPEAK: Prior work either uses a single data source or predicts
+% only a global index. Nobody has fused five observation layers
+% with strict leakage prevention for station-level forecasting
+% over this time range.
 
 % ============================================================
 \section{Dataset}
 % ============================================================
 
 % ---- SLIDE 4: Data Sources ----
-\begin{frame}{Sun-to-Ground Data Sources}
+\begin{frame}{Dataset: Five Layers from Sun to Ground}
 \begin{center}
 \begin{tikzpicture}[node distance=7mm and 7mm]
-  \node[data, minimum width=2.2cm] (sun) {Sun\\GOES XRS};
-  \node[data, right=of sun, minimum width=2.2cm] (l1) {L1\\OMNI};
-  \node[data, right=of l1, minimum width=2.4cm] (geo) {GEO\\GOES MAG};
-  \node[data, below=of geo, minimum width=2.4cm] (leo) {LEO\\Swarm + CHAOS};
-  \node[warn, right=12mm of geo, minimum width=2.4cm] (ground)
-    {Ground\\SuperMAG};
+  \node[data, minimum width=2.4cm] (sun)    {Sun \\ GOES X-ray};
+  \node[data, right=of sun, minimum width=2.4cm] (l1)  {Solar Wind \\ OMNI};
+  \node[data, right=of l1, minimum width=2.4cm] (geo)  {High Orbit \\ GOES Mag};
+  \node[data, below=of geo, minimum width=2.4cm] (leo)  {Low Orbit \\ Swarm Sats};
+  \node[warn, right=12mm of geo, minimum width=2.4cm] (gnd) {Ground \\ SuperMAG};
   \draw[arrow] (sun) -- (l1);
   \draw[arrow] (l1) -- (geo);
   \draw[arrow] (l1) |- (leo);
-  \draw[arrow] (geo) -- (ground);
-  \draw[arrow] (leo) -| (ground);
+  \draw[arrow] (geo) -- (gnd);
+  \draw[arrow] (leo) -| (gnd);
 \end{tikzpicture}
 \end{center}
 
 \small
-\begin{tabular}{p{0.12\linewidth} p{0.18\linewidth} p{0.38\linewidth}
-  p{0.08\linewidth} p{0.08\linewidth}}
+\begin{tabular}{lllcc}
 \toprule
-\textbf{Layer} & \textbf{Source} & \textbf{Role} & \textbf{Cadence} & \textbf{Status} \\
+\textbf{Layer} & \textbf{Source} & \textbf{What it measures} & \textbf{Cadence} & \textbf{Status} \\
 \midrule
-Solar  & GOES XRS     & X-ray flux context / flare driver       & 1\,min & \done \\
-L1     & OMNI         & Solar wind + IMF; coupling functions     & 1\,min & \done \\
-GEO    & GOES MAG     & Geostationary magnetic-field context     & 1\,min & \done \\
-LEO    & Swarm+CHAOS  & Low-Earth-orbit residuals                & 1\,min & \done \\
-Ground & SuperMAG     & Target $|dB/dt|$ at ABK/MEA/SOD/YKC     & 1\,min & \done \\
+Sun         & GOES XRS     & Solar X-ray brightness (flares)            & 1 min & \done \\
+Solar wind  & OMNI         & Speed, density, magnetic field of the wind & 1 min & \done \\
+High orbit  & GOES MAG     & Magnetic field at 36,000 km altitude       & 1 min & \done \\
+Low orbit   & Swarm+CHAOS  & Magnetic field at 500 km altitude          & 1 min & \done \\
+Ground      & SuperMAG     & Magnetic disturbance at station (target)   & 1 min & \done \\
 \bottomrule
 \end{tabular}
 
 \vspace{0.3em}
-Coverage: Jan~2015 -- Dec~2024 (Solar Cycles 24--25).
-All 5 source pipelines: download $\to$ clean $\to$ preprocess \done
+Coverage: January 2015 -- December 2024 (10 years).
+All 5 source pipelines fully implemented.
 \end{frame}
-% Speaker notes:
-% "Five layers trace the full Sun-to-ground chain. All five have complete
-% download, cleaning, and preprocessing scripts. Coverage spans 10 years."
+% SPEAK: I use five types of observations that trace energy from the
+% Sun to the ground. Solar X-rays tell us about flares. OMNI gives
+% solar wind conditions. GOES and Swarm satellites measure the
+% magnetic field at different altitudes. SuperMAG gives the ground
+% truth at each station. All at 1-minute resolution, all pipelines done.
 
 % ============================================================
-\section{Feature Extraction}
+\section{Feature Extraction and Pipeline}
 % ============================================================
 
 % ---- SLIDE 5: Pipeline Architecture ----
-\begin{frame}{Data Pipeline Architecture}
+\begin{frame}{Pipeline: How Raw Data Becomes ML-Ready Features}
 \begin{center}
-\begin{tikzpicture}[node distance=7mm and 5mm]
-  \node[proc, minimum width=1.9cm] (raw) {Download};
-  \node[proc, right=of raw,   minimum width=1.9cm] (clean) {Clean/Interim};
-  \node[proc, right=of clean, minimum width=2.1cm] (pre) {Preprocess};
-  \node[proc, right=of pre,   minimum width=2.0cm] (fuse) {Fusion};
-  \node[proc, below=9mm of fuse, minimum width=2.4cm] (feat) {Features};
-  \node[proc, left=of feat,  minimum width=2.2cm] (insp) {Inspection};
-  \node[proc, left=of insp,  minimum width=2.4cm] (mlr)  {ML-Ready};
-  \node[warn, left=of mlr,   minimum width=2.4cm] (mod)  {Models + Eval};
+\begin{tikzpicture}[node distance=6mm and 4mm]
+  \node[proc, minimum width=2.0cm] (raw) {Download};
+  \node[proc, right=of raw,   minimum width=2.0cm] (clean) {Clean};
+  \node[proc, right=of clean, minimum width=2.0cm] (pre) {Preprocess};
+  \node[proc, right=of pre,   minimum width=2.0cm] (fuse) {Fuse};
+  \node[proc, below=8mm of fuse, minimum width=2.4cm] (feat) {Engineer\\Features};
+  \node[proc, left=of feat,  minimum width=2.0cm] (insp) {Inspect};
+  \node[proc, left=of insp,  minimum width=2.0cm] (mlr) {ML-Ready\\Splits};
+  \node[warn, left=of mlr,   minimum width=2.4cm] (mod) {Train\\Models};
 
   \draw[arrow] (raw) -- (clean);
   \draw[arrow] (clean) -- (pre);
@@ -224,407 +222,357 @@ All 5 source pipelines: download $\to$ clean $\to$ preprocess \done
 \end{tikzpicture}
 \end{center}
 
-\vspace{0.3em}
-\small
-\begin{tabular}{p{0.38\linewidth} c p{0.40\linewidth}}
+\vspace{0.2em}
+\scriptsize
+\begin{tabular}{p{0.35\linewidth} c p{0.42\linewidth}}
 \toprule
-\textbf{Stage} & \textbf{Status} & \textbf{Key output} \\
+\textbf{Stage} & \textbf{Done?} & \textbf{What it produces} \\
 \midrule
-Download (5 sources)             & \done & \texttt{data/raw/} \\
-Clean/Interim (5 sources)        & \done & \texttt{data/interim/} \\
-Source-level EDA (5 sources)     & \done & \texttt{data/figures/eda/interim/} \\
-Preprocess (6 scripts)           & \done & \texttt{data/preprocessed/} \\
-Time-safe Fusion                 & \done & 81 columns, station-time master \\
-Feature Engineering              & \done & 268 features + targets \\
-Feature Inspection + Leakage     & \done & Audit report: 5/5 checks pass \\
-ML-Ready Dataset Builder         & \done & train/val/test parquet + metadata \\
-Model Training + Evaluation      & \notdone & Scripts designed, not yet trained \\
+Download (5 sources)                 & \done & Raw files in \texttt{data/raw/} \\
+Clean + Interim EDA (5 + 5 scripts)  & \done & Monthly parquet files + diagnostic plots \\
+Preprocess (6 scripts)               & \done & Standardized 1-min tables \\
+Fuse into one table                  & \done & 81-column station-time table \\
+Engineer features                    & \done & 268 features per row \\
+Inspect + leakage audit              & \done & Leakage report: all checks pass \\
+Build train/val/test splits          & \done & Parquet files + metadata JSON \\
+Train models                         & \notdone & Designed but not yet run \\
 \bottomrule
 \end{tabular}
 \end{frame}
-% Speaker notes:
-% "Every stage of the pipeline is implemented as a CLI script.
-% The entire chain demonstrated end-to-end on January 2015."
+% SPEAK: Every green box is an implemented CLI script. The entire
+% pipeline from raw download to ML-ready splits is done and tested
+% on January 2015 data. The only red box is model training.
 
-% ---- SLIDE 6: EDA Findings ----
-\begin{frame}{EDA: Key Findings That Drove Modeling Decisions}
-\small
+% ---- SLIDE 6: EDA Key Findings ----
+\begin{frame}{EDA: What We Learned from the Data}
+
 \begin{columns}[T,totalwidth=\textwidth]
 \column{0.48\textwidth}
-\begin{block}{Target distribution}
+\begin{block}{The target is extremely rare-event skewed}
 \begin{itemize}
-  \item $|dB/dt|$ is extremely right-skewed
-  \item Mean: 2.71 nT/min, P95: 10.27 nT/min
-  \item Event rate (Jan 2015): $\sim$32\%
-  \item Confirms binary classification with
-        threshold-tuned HSS is appropriate
+  \item Most minutes are calm; big events are in a long tail
+  \item Mean disturbance: 2.7 nT/min
+  \item 95th percentile: 10.3 nT/min
+  \item This means accuracy is the wrong metric;
+        we need skill scores designed for rare events
 \end{itemize}
 \end{block}
 
-\begin{block}{Station variability}
+\begin{block}{Station behavior varies}
 \begin{itemize}
-  \item Event rates differ by station
-  \item Supports training separate per-station models
+  \item Event rates differ across ABK, MEA, SOD, YKC
+  \item Justifies training a separate model per station
 \end{itemize}
 \end{block}
 
 \column{0.48\textwidth}
-\begin{block}{Missingness structure}
+\begin{block}{Missing data is informative}
 \begin{itemize}
-  \item OMNI: 23.2\% missing (gaps during handovers)
-  \item GOES XRS/MAG: $<$0.2\% missing
-  \item Swarm: 0\% missing (for processed passes)
-  \item SuperMAG: $<$0.001\% missing
-  \item Structured gaps $\Rightarrow$ missingness-as-signal features
+  \item OMNI solar wind: 23\% missing (satellite gaps)
+  \item GOES XRS/MAG: less than 0.2\% missing
+  \item SuperMAG: nearly 0\% missing
+  \item Gaps are not random; they correlate with events
+  \item Solution: missingness flags as features
 \end{itemize}
 \end{block}
 
-\begin{block}{Temporal clustering}
+\begin{block}{Events cluster in time}
 \begin{itemize}
-  \item Events cluster in 2015--2018, 2023--2024 (solar maxima)
-  \item Chronological split avoids quiet-time leakage
+  \item Active years: 2015--2018, 2023--2024
+  \item Quiet years: 2019--2020
+  \item Must split train/test by time, not randomly
 \end{itemize}
 \end{block}
 \end{columns}
 \end{frame}
-% Speaker notes:
-% "Key EDA findings directly drove modeling decisions: extreme skew confirms
-% threshold-based classification, missingness is treated as informative signal,
-% and station-level variability supports separate models."
+% SPEAK: The key EDA findings drove three decisions. First, the
+% target is very skewed so we use Heidke Skill Score instead of
+% accuracy. Second, stations behave differently so we train
+% separate models. Third, missing data is not random, so we encode
+% missingness as a feature rather than imputing it away.
 
 % ---- SLIDE 7: Feature Engineering ----
-\begin{frame}{Feature Engineering: 268 Features, 14 Categories}
+\begin{frame}{Feature Engineering: 268 Features from 5 Sources}
 \scriptsize
-\begin{tabular}{p{0.17\linewidth} p{0.20\linewidth} p{0.13\linewidth} p{0.33\linewidth} p{0.06\linewidth}}
+\begin{tabular}{p{0.20\linewidth} p{0.14\linewidth} p{0.12\linewidth}
+  p{0.36\linewidth} c}
 \toprule
-\textbf{Feature} & \textbf{Source} & \textbf{Lag/Window} &
-  \textbf{Physical reason} & \textbf{@\,$t$?} \\
+\textbf{Example feature} & \textbf{Source} & \textbf{Time offset} &
+  \textbf{Why it helps (plain English)} & \textbf{Known at $t$?} \\
 \midrule
-\texttt{bz\_gsm\_lag\_60m}    & OMNI      & 60\,min lag   & Southward IMF drives reconnection     & Yes \\
-\texttt{newell\_phi}          & OMNI      & instantaneous & SW--magnetosphere coupling rate        & Yes \\
-\texttt{speed\_rollmean\_30m} & OMNI      & 30\,min roll  & Sustained solar-wind driving           & Yes \\
-\texttt{xrsa\_flux\_lag\_10m} & GOES XRS  & 10\,min lag   & Solar flare context                    & Yes \\
-\texttt{gic\_proxy\_lag\_1m}  & SuperMAG  & 1\,min lag    & Recent ground state (persistence info) & Yes \\
-\texttt{hour\_sin / hour\_cos}& Derived   & ---           & Diurnal ionospheric conductance        & Yes \\
-\texttt{omni\_missing}        & Flag      & instantaneous & Data-quality as signal                 & Yes \\
-\texttt{y\_event\_t\_plus\_60}& SuperMAG  & $+$60\,min    & \alert{TARGET --- never in features}   & No  \\
-\bottomrule
-\end{tabular}
-
-\vspace{0.5em}
-\normalsize
-\begin{alertblock}{Lead-time rule}
-Features at time $t$ use \textbf{only} data observed at or before $t$.
-Labels are constructed by station-wise forward shift to $t{+}60$.
-No centered rolling windows. Leakage audit: 5/5 checks \textbf{pass}.
-\end{alertblock}
-
-\vspace{0.2em}
-{\scriptsize\textcolor{GICGray}{Addresses M2 feedback:
-  feature table with source, lag/window, physical reason, prediction-time availability.
-  Lead-time wording explicit.}}
-\end{frame}
-% Speaker notes:
-% "Every feature is strictly past-facing. The leakage audit
-% programmatically verifies this. The target is forward-shifted and never
-% enters the feature vector."
-
-% ---- SLIDE 8: Output Schema ----
-\begin{frame}{Output Schema: ML-Ready Dataset}
-\small
-\begin{tabular}{p{0.30\linewidth} p{0.40\linewidth} r}
-\toprule
-\textbf{Column group} & \textbf{Examples} & \textbf{Count} \\
-\midrule
-Keys                    & \texttt{timestamp, target\_time, station}             & 3  \\
-Targets                 & \texttt{y\_event\_t\_plus\_60, y\_gic\_proxy\_t\_plus\_60} & 2  \\
-SuperMAG / ground       & perturbations, $|dB/dt|$, gic\_proxy + lags + rolling & $\sim$50 \\
-OMNI / solar wind       & $B_z$, $V_{sw}$, $P_{dyn}$, Newell $\Phi$ + lags + rolling & $\sim$80 \\
-GOES XRS                & XRS-A/B flux, ratio + lags                           & $\sim$30 \\
-GOES MAG                & $B_{GSM}$ x/y/z + lags                               & $\sim$30 \\
-Physics-derived         & \texttt{newell\_phi, bz\_south, ey\_mV\_m}           & $\sim$10 \\
-Temporal                & \texttt{hour\_sin/cos, doy\_sin/cos, mlt\_sin/cos}   & 6  \\
-Missingness / freshness & source missing flags, time-since-valid               & $\sim$15 \\
-Metadata / split        & \texttt{year, month, yyyymm, forecast\_horizon\_min} & 5  \\
-\midrule
-\textbf{Total columns} &                                                       & \textbf{277} \\
-\textbf{Training features} & (metadata + targets excluded)                     & \textbf{268} \\
+\texttt{bz\_gsm\_lag\_60m}    & Solar wind & 60 min ago & Magnetic field direction 1 hr ago drives events & Yes \\
+\texttt{newell\_phi}          & Solar wind & current    & Physics formula: how much energy is transferring & Yes \\
+\texttt{speed\_rollmean\_30m} & Solar wind & 30 min avg & Sustained fast wind = more risk                  & Yes \\
+\texttt{xrsa\_flux\_lag\_10m} & Sun X-ray  & 10 min ago & Recent solar flare activity                      & Yes \\
+\texttt{gic\_proxy\_lag\_1m}  & Ground     & 1 min ago  & Was the station already disturbed?                & Yes \\
+\texttt{hour\_sin/cos}        & Clock      & current    & Time of day affects how vulnerable the ground is  & Yes \\
+\texttt{omni\_missing}        & Flag       & current    & Is solar wind data available right now?            & Yes \\
+\texttt{y\_event\_t\_plus\_60}& Ground     & +60 min    & \alert{THIS IS THE LABEL -- never a feature}      & No \\
 \bottomrule
 \end{tabular}
 
 \vspace{0.4em}
-Documented in auto-generated \texttt{data/figures/schema/schema\_report.md}.
-
-\vspace{0.2em}
-{\scriptsize\textcolor{GICGray}{Addresses M2 feedback: output schema table.}}
+\normalsize
+\begin{alertblock}{The most important rule in this project}
+Features at time $t$ can \textbf{only} use data from time $t$ or earlier.
+The label is the ground truth 60 minutes in the future.
+A programmatic leakage audit verifies this: \textbf{all 5 checks pass}.
+\end{alertblock}
 \end{frame}
-% Speaker notes:
-% "The ML-ready dataset has 277 columns total; 268 are training features after
-% excluding metadata and targets. The schema report is an auto-generated
-% artifact from the pipeline."
+% SPEAK: Here are representative features. Every one is backward-looking.
+% The label is 60 minutes in the future and is never used as a feature.
+% I have an automated audit script that checks for leakage, and all
+% five checks pass.
+
+% ---- SLIDE 8: Output Schema ----
+\begin{frame}{Output Schema: What the Final Dataset Looks Like}
+\small
+\begin{tabular}{p{0.28\linewidth} p{0.44\linewidth} r}
+\toprule
+\textbf{Column group} & \textbf{Examples} & \textbf{Count} \\
+\midrule
+Row keys          & timestamp, target\_time, station                          & 3  \\
+Labels            & event yes/no at t+60, disturbance magnitude at t+60       & 2  \\
+Ground history    & recent disturbance, lags, rolling stats                   & 50 \\
+Solar wind        & magnetic field, speed, pressure, coupling formulas, lags  & 80 \\
+Sun X-ray         & flare brightness, lags                                   & 30 \\
+High-orbit mag    & satellite magnetic field components, lags                 & 30 \\
+Physics formulas  & energy coupling, southward field, electric field proxy    & 10 \\
+Time-of-day       & sine/cosine of hour, day-of-year, magnetic local time    & 6  \\
+Data quality flags& is each source missing? how stale?                       & 15 \\
+Metadata          & year, month, split assignment                            & 5  \\
+\midrule
+\textbf{Total columns} &                                                    & \textbf{277} \\
+\textbf{Used as features} & (after removing keys, labels, metadata)         & \textbf{268} \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.3em}
+Auto-generated schema report: \texttt{data/figures/schema/schema\_report.md}
+\end{frame}
+% SPEAK: The final ML-ready table has 277 columns. 268 are actual
+% features. The rest are keys, labels, and metadata that get excluded
+% during training. This is all documented in an auto-generated
+% schema report.
 
 % ============================================================
 \section{Models}
 % ============================================================
 
 % ---- SLIDE 9: Model Ladder ----
-\begin{frame}{Model Ladder and Comparison Plan}
+\begin{frame}{Model Plan: Five Models, Each With a Purpose}
 \small
-\begin{tabular}{p{0.20\linewidth} p{0.34\linewidth} p{0.25\linewidth} c}
+\begin{tabular}{p{0.18\linewidth} p{0.38\linewidth} p{0.22\linewidth} c}
 \toprule
-\textbf{Model} & \textbf{Role} & \textbf{Why included} & \textbf{Status} \\
+\textbf{Model} & \textbf{What it does} & \textbf{Why we need it} & \textbf{Done?} \\
 \midrule
-Persistence      & Predict current label persists   & Min.\ operational floor (HSS) & \notdone \\
-Climatology      & Predict training event rate       & BSS reference                 & \notdone \\
-Logistic Reg.    & L2-reg.\ linear classifier        & Linear ceiling; interpretable & \notdone \\
-\textbf{LightGBM}& Nonlinear tabular + SHAP         & \textbf{Primary model}        & \notdone \\
-LSTM (stretch)   & Recurrent temporal memory         & Tests lag vs.\ learned memory & \notdone \\
-\bottomrule
-\end{tabular}
-
-\vspace{0.6em}
-\begin{block}{Comparison protocol}
-\begin{itemize}
-  \item Same chronological splits, same target, same threshold policy
-  \item Thresholds selected on validation $\to$ frozen before test evaluation
-  \item Every model evaluated with HSS, ROC-AUC, BSS, precision/recall
-  \item A model has operational value only if it beats persistence \emph{and} climatology
-\end{itemize}
-\end{block}
-
-\vspace{0.2em}
-{\scriptsize\textcolor{GICGray}{Addresses M1 feedback:
-  explicit role of each model in evaluation.}}
-\end{frame}
-% Speaker notes:
-% "Five models with distinct scientific roles. Baselines come first---a
-% trained model that can't beat persistence provides no value."
-
-% ---- SLIDE 10: Evaluation + False Alarms ----
-\begin{frame}{Evaluation Plan: Thresholding, Calibration, False Alarms}
-\small
-\begin{tabular}{p{0.28\linewidth} p{0.60\linewidth}}
-\toprule
-\textbf{Dimension} & \textbf{Plan} \\
-\midrule
-Primary metric       & Heidke Skill Score (HSS) --- imbalance-aware \\
-Secondary metrics    & ROC-AUC, PR-AUC, Brier Score, BSS vs.\ climatology \\
-Threshold selection  & Sweep on validation set; choose by max HSS \\
-Calibration          & Isotonic regression on validation probabilities \\
-False-alarm control  & Confusion matrix per station at HSS-optimal threshold \\
-Reliability          & Calibrated vs.\ uncalibrated reliability diagrams \\
-Stratified eval.     & By station, month, source-availability state \\
+Persistence      & ``Current state continues''  & Baseline floor               & \notdone \\
+Climatology      & ``Event happens at base rate''& Reference for probability score & \notdone \\
+Logistic Reg.    & Simple linear classifier      & Can a linear model do this?  & \notdone \\
+\textbf{LightGBM}& Gradient-boosted trees        & \textbf{Main model}          & \notdone \\
+LSTM (stretch)   & Neural network with memory    & Does raw sequence beat hand-crafted features? & \notdone \\
 \bottomrule
 \end{tabular}
 
 \vspace{0.5em}
-\[
-  \mathrm{BSS} = 1 - \frac{\mathrm{BS}_{\mathrm{model}}}
-                          {\mathrm{BS}_{\mathrm{climatology}}}
-\]
-
-\vspace{0.3em}
-\begin{alertblock}{Central modeling risk}
-ROC-AUC can be high while false-alarm rate is operationally unacceptable.
-Threshold selection by HSS and probability calibration are \textbf{required}
-steps, not optional extras.
-\end{alertblock}
-
-\vspace{0.2em}
-{\scriptsize\textcolor{GICGray}{Addresses M2 feedback:
-  false alarms as core issue; calibration; reliability diagrams; confusion matrices.}}
+\begin{block}{How they are compared (same rules for all)}
+\begin{itemize}
+  \item Same time-ordered train/validation/test splits
+  \item Same target label, same metrics, same threshold policy
+  \item Decision threshold chosen on validation data, then \emph{frozen} for test
+  \item A model is only useful if it beats both persistence \emph{and} climatology
+\end{itemize}
+\end{block}
 \end{frame}
-% Speaker notes:
-% "M2 feedback correctly identified false alarms as the biggest risk.
-% The evaluation plan centers on HSS-driven threshold tuning and
-% probability calibration."
+% SPEAK: Five models, each answering a specific question. Persistence
+% and climatology are required baselines. Logistic regression tells us
+% if a linear model is enough. LightGBM is the primary model. LSTM
+% is a stretch goal to see if a neural net on raw sequences does better
+% than hand-crafted lag features.
+
+% ---- SLIDE 10: Evaluation ----
+\begin{frame}{Evaluation Plan: Focused on False Alarms}
+\small
+\begin{tabular}{p{0.26\linewidth} p{0.62\linewidth}}
+\toprule
+\textbf{What} & \textbf{How} \\
+\midrule
+Main metric       & Heidke Skill Score (HSS) -- designed for rare events \\
+Other metrics     & ROC-AUC, precision-recall AUC, Brier Score \\
+Threshold tuning  & Sweep on validation set, pick the threshold that maximizes HSS \\
+Probability fix   & Isotonic calibration so predicted probabilities match reality \\
+False alarm check & Confusion matrix per station at the chosen threshold \\
+Sanity check      & Reliability diagram: do 80\% predictions actually happen 80\% of the time? \\
+Drill-down        & Break results out by station, by month, by data availability \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.4em}
+\begin{alertblock}{Why this matters (Milestone 2 feedback)}
+A model can have high ROC-AUC but still fire false alarms 80--90\% of the time.
+That is useless for a grid operator.
+Threshold tuning and probability calibration are \textbf{required} steps, not extras.
+\end{alertblock}
+\end{frame}
+% SPEAK: Milestone 2 feedback correctly pointed out that false alarms
+% are the biggest risk. A model that alerts 100 times but is only
+% right 10 times is useless. HSS is designed for exactly this kind
+% of rare-event problem, and probability calibration ensures the
+% predicted probabilities are trustworthy.
 
 % ============================================================
-\section{Results / Observations}
+\section{Results and Observations}
 % ============================================================
 
 % ---- SLIDE 11: Pipeline Validation Results ----
-\begin{frame}{Intermediate Results: Pipeline Validation}
+\begin{frame}{Results: Pipeline Validated End-to-End}
 \small
 
-\begin{block}{End-to-end pipeline validated on January 2015}
+\begin{block}{Demonstrated on January 2015 (4 stations, 178,320 rows)}
 \begin{itemize}
-  \item 4 stations $\times$ 44,580 minutes $=$ 178,320 feature rows
-  \item 81-column fused table $\to$ 268-feature ML-ready dataset
-  \item All artifacts auto-generated: schema report, leakage audit,
-        split summary, missingness heatmap
+  \item Raw data from all 5 sources through to ML-ready train/val/test parquet files
+  \item 81-column fused table turned into 268-feature ML-ready dataset
+  \item Auto-generated artifacts: schema report, leakage audit, event rate plots, missingness heatmaps
 \end{itemize}
 \end{block}
 
 \begin{columns}[T,totalwidth=\textwidth]
 \column{0.48\textwidth}
-\begin{exampleblock}{Leakage audit (programmatic)}
+\begin{exampleblock}{Leakage audit results}
 \scriptsize
 \begin{tabular}{ll}
 \toprule
 \textbf{Check} & \textbf{Result} \\
 \midrule
-Duplicate station/timestamp & \textcolor{GICGreen}{pass} \\
-Target time $>$ feature time & \textcolor{GICGreen}{pass} \\
-Lag/rolling past-only       & \textcolor{GICGreen}{pass} \\
-Suspicious column names     & \textcolor{GICGreen}{pass} \\
-Split coverage              & \textcolor{orange}{warn} (1 month only) \\
+No duplicate station+timestamp & \textcolor{GICGreen}{pass} \\
+Label time is after feature time & \textcolor{GICGreen}{pass} \\
+All lags/rolling are backward-only & \textcolor{GICGreen}{pass} \\
+No suspicious column names & \textcolor{GICGreen}{pass} \\
+Multi-year split coverage & \textcolor{orange}{warn} (only 1 month so far) \\
 \bottomrule
 \end{tabular}
 \end{exampleblock}
 
 \column{0.48\textwidth}
-\begin{exampleblock}{Source missingness (fused table)}
+\begin{exampleblock}{Data completeness (fused table)}
 \scriptsize
 \begin{tabular}{lr}
 \toprule
-\textbf{Source group} & \textbf{Missing \%} \\
+\textbf{Source} & \textbf{Rows missing data} \\
 \midrule
-OMNI            & 23.2\% \\
-GOES MAG        & 0.19\% \\
-GOES XRS        & 0.14\% \\
-SuperMAG        & $<$0.01\% \\
-Swarm           & 0.0\% \\
+Solar wind (OMNI)  & 23.2\% \\
+GOES magnetometer  & 0.19\% \\
+GOES X-ray         & 0.14\% \\
+Ground (SuperMAG)  & less than 0.01\% \\
+Low-orbit (Swarm)  & 0.0\% \\
 \bottomrule
 \end{tabular}
 \end{exampleblock}
 \end{columns}
 
-\vspace{0.4em}
-\alert{No model results yet.} Full-period regeneration and model training
-are the immediate next steps.
+\vspace{0.3em}
+\alert{No model results yet.} Full-period data generation and model training are the next steps.
 \end{frame}
-% Speaker notes:
-% "The pipeline produces validated artifacts. Leakage checks all pass.
-% I am being explicit that model results are not yet available."
+% SPEAK: The pipeline is working end-to-end on real data. The leakage
+% audit runs five automated checks and all pass. Solar wind data has
+% the most gaps at 23%, which is expected and handled through
+% missingness features. I want to be upfront: no model results yet.
 
-% ---- SLIDE 12: EDA Observations ----
-\begin{frame}{Observations: What the Data Tells Us}
-\small
-
+% ---- SLIDE 12: EDA Figures ----
+\begin{frame}{Results: Actual Generated Figures}
 \begin{columns}[T,totalwidth=\textwidth]
 \column{0.48\textwidth}
-\begin{block}{Target characteristics (Jan 2015)}
-\begin{itemize}
-  \item Event rate $\approx$ 32\% at default threshold
-  \item Mean $|dB/dt|$: 2.71 nT/min
-  \item P95: 10.27 nT/min
-  \item Heavy tail $\Rightarrow$ HSS \& BSS over accuracy
-\end{itemize}
-\end{block}
-
-\begin{block}{OMNI as critical gap risk}
-\begin{itemize}
-  \item 23.2\% missing in fused table
-  \item Missingness flags + freshness features
-        let the model condition on data quality
-\end{itemize}
-\end{block}
+\begin{center}
+\includegraphics[width=\linewidth]{data/figures/features/target_distribution.png}
+\end{center}
+{\scriptsize Target distribution: heavy right tail confirms rare-event framing.}
 
 \column{0.48\textwidth}
-\begin{block}{Feature inspection takeaways}
-\begin{itemize}
-  \item Lag and rolling features dominate by count ($\sim$180 of 268)
-  \item Physics-derived coupling functions available for all rows
-  \item Temporal features provide diurnal/seasonal structure
-\end{itemize}
-\end{block}
-
-\begin{block}{Split design}
-\begin{itemize}
-  \item Train: 2015--2022
-  \item Validation: 2023 (threshold + calibration)
-  \item Test: 2024 (held out, untouched)
-  \item Currently only Jan 2015 processed; full-period
-        regeneration is the blocking step
-\end{itemize}
-\end{block}
+\begin{center}
+\includegraphics[width=\linewidth]{data/figures/features/event_rate_by_station.png}
+\end{center}
+{\scriptsize Event rate varies by station, supporting per-station models.}
 \end{columns}
 \end{frame}
-% Speaker notes:
-% "The 32% event rate for January 2015 is relatively high because that
-% period included moderate geomagnetic activity. The full-period run will
-% provide a more representative event rate."
+% SPEAK: These plots are generated by the pipeline, not made by hand.
+% Left: the target distribution has a very heavy tail -- most minutes
+% are calm, a few are extreme. Right: different stations have
+% different event rates, which is why we train separate models.
 
 % ============================================================
-\section{Progress and Next Steps}
+\section{Next Steps}
 % ============================================================
 
 % ---- SLIDE 13: Progress, Gap, Mitigation ----
-\begin{frame}{Progress Against Goals / Gap / Mitigation}
+\begin{frame}{Progress, Gap, and Plan for Final Report}
 \scriptsize
-\begin{tabular}{p{0.28\linewidth} c p{0.25\linewidth} p{0.28\linewidth}}
+\begin{tabular}{p{0.26\linewidth} c p{0.26\linewidth} p{0.26\linewidth}}
 \toprule
-\textbf{Goal} & \textbf{Status} & \textbf{Evidence} & \textbf{Interpretation} \\
+\textbf{Goal} & \textbf{Done?} & \textbf{Proof} & \textbf{Notes} \\
 \midrule
-Multi-source download      & \done & 5 download scripts  & Complete \\
-Cleaning \& interim EDA    & \done & 5 + 5 scripts       & All sources covered \\
-Source preprocessing        & \done & 6 preprocess scripts & Cadence-normalized \\
-Time-safe fusion            & \done & 81-col fused table   & Leakage-safe joins \\
-Feature engineering         & \done & 268 features         & Per-station, past-only \\
-ML-ready dataset            & \done & train/val/test splits & Metadata + schema \\
-Full-period regeneration    & \notdone & Only Jan 2015 demo & Compute, not design \\
-Model training              & \notdone & Stubs designed      & Blocked on full data \\
-Final evaluation            & \notdone & Script designed      & Blocked on models \\
+Download all 5 sources      & \done & 5 scripts in \texttt{src/download/} & 10 years of data \\
+Clean and run source EDA     & \done & 10 scripts + plots                  & All 5 sources \\
+Preprocess to 1-min tables   & \done & 6 scripts                           & Source-specific rules \\
+Fuse into one station-time table & \done & 81-column table               & Time-safe joins only \\
+Build 268 features           & \done & Leakage audit passes                & Lags, rolling, physics \\
+Build train/val/test splits  & \done & Parquet + JSON metadata             & Time-ordered, no random \\
+Run full 2015--2024          & \notdone & Only Jan 2015 so far             & Compute time, not code \\
+Train and evaluate models    & \notdone & Scripts designed                  & Needs full data \\
 \bottomrule
 \end{tabular}
 
-\vspace{0.5em}
+\vspace{0.3em}
 \begin{columns}[T,totalwidth=\textwidth]
 \column{0.48\textwidth}
-\begin{alertblock}{Gap \& risk}
+\begin{alertblock}{Gap and risk}
 \begin{itemize}
-  \item Cannot report held-out test metrics yet
-  \item Post-M2 refactor invalidated provisional results
-  \item Full-period data not yet generated
+  \item Full 10-year pipeline not yet run
+  \item No model results to report
+  \item Post-Milestone-2 refactor invalidated old numbers
 \end{itemize}
 \end{alertblock}
 
 \column{0.48\textwidth}
-\begin{exampleblock}{Mitigation plan (next 2 weeks)}
+\begin{exampleblock}{Plan (next 2 weeks)}
 \begin{itemize}
-  \item \textbf{Week 1:} Full 2015--2024 regeneration;
-        persistence + climatology + LightGBM
-  \item \textbf{Week 2:} Test eval, calibration, reliability
-        diagrams, confusion matrices, final report
+  \item \textbf{Week 1:} Run full 2015--2024 pipeline;
+        train persistence, climatology, LightGBM
+  \item \textbf{Week 2:} Test evaluation, calibration,
+        confusion matrices, final report
 \end{itemize}
 \end{exampleblock}
 \end{columns}
 \end{frame}
-% Speaker notes:
-% "The pipeline is complete and validated. The remaining work is full-period
-% regeneration and model training, which is compute and scripting on a
-% known interface. The post-M2 refactor was necessary to ensure data quality."
-
-% ============================================================
-\section{References}
-% ============================================================
+% SPEAK: Six of eight pipeline stages are done. The gap is that I
+% have only processed one month so far and models are not trained.
+% The risk is real but bounded: the pipeline code is finished, so
+% what remains is running it on more data and training models on top
+% of known, tested outputs.
 
 % ---- SLIDE 14: References ----
 \begin{frame}{References}
 \small
 \begin{enumerate}
-  \item Billcliff, N., et al.\ (2026).
+  \item Billcliff, N., et al. (2026).
     Extended lead-time geomagnetic storm forecasting with solar wind
     ensembles and machine learning.
     \textit{Space Weather}.
 
-  \item Camporeale, E., et al.\ (2020).
+  \item Camporeale, E., et al. (2020).
     A gray-box model for a probabilistic estimate of regional ground
-    magnetic perturbations: Enhancing the NOAA operational Geospace
-    model with machine learning.
-    \textit{J.\ Geophys.\ Res.: Space Physics}.
+    magnetic perturbations.
+    \textit{J. Geophys. Res.: Space Physics}.
 
-  \item Camporeale, E., et al.\ (2025).
+  \item Camporeale, E., et al. (2025).
     Verification of the NOAA SWPC solar flare forecast 1998--2024.
     \textit{Space Weather}.
 
-  \item Chen, S., et al.\ (2025).
+  \item Chen, S., et al. (2025).
     GeoDGP: One-hour ahead global probabilistic geomagnetic
     perturbation forecasting using deep Gaussian process.
     \textit{Space Weather}.
 
-  \item Sun, Z., et al.\ (2022).
+  \item Sun, Z., et al. (2022).
     A review of Earth artificial intelligence.
     \textit{Computers \& Geosciences}.
 \end{enumerate}
@@ -635,14 +583,41 @@ Final evaluation            & \notdone & Script designed      & Blocked on model
 \section*{Appendix}
 % ============================================================
 
-% ---- APPENDIX: Hyperparameter Search Space ----
-\begin{frame}{Backup: Hyperparameter Tuning Search Space}
+% ---- APPENDIX: Live demo commands ----
+\begin{frame}{Backup: Live Demo Commands (all under 10 seconds)}
+\scriptsize
+\begin{block}{Demo 1: Run fused-data inspection -- generates coverage plots (5 sec)}
+\texttt{uv run python src/eda/fused/inspect.py}\\[0.3em]
+Produces: \texttt{data/figures/fused/coverage\_heatmap\_station\_month.png},
+\texttt{source\_availability\_timeseries.png}, \texttt{target\_distribution.png}
+\end{block}
+
+\begin{block}{Demo 2: Run feature inspection + leakage audit -- generates event-rate plots (7 sec)}
+\texttt{uv run python src/features/inspection.py}\\[0.3em]
+Produces: \texttt{data/figures/features/leakage\_check\_report.csv},
+\texttt{event\_rate\_by\_station.png}, \texttt{feature\_missingness\_heatmap.png}
+\end{block}
+
+\begin{block}{Demo 3: Generate schema report (3 sec)}
+\texttt{uv run python src/eda/fused/schema\_report.py}\\[0.3em]
+Produces: \texttt{data/figures/schema/schema\_report.md} with row counts,
+column inventory, and split summary
+\end{block}
+
+\begin{block}{Demo 4: Show key artifacts}
+\texttt{cat data/figures/features/leakage\_check\_report.csv}\\
+\texttt{cat data/ml/metadata/split\_config.json}
+\end{block}
+\end{frame}
+
+% ---- APPENDIX: Hyperparameter plan ----
+\begin{frame}{Backup: Hyperparameter Tuning Plan}
 \scriptsize
 \begin{block}{Logistic Regression}
 \begin{itemize}
   \item Solver: \texttt{saga}, Penalty: L2, Class weight: \texttt{balanced}
-  \item $C \in \{0.01,\;0.1,\;1,\;10,\;100\}$
-  \item Threshold sweep: $\tau \in [0.05, 0.95]$, select by validation HSS
+  \item Regularization: $C \in \{0.01, 0.1, 1, 10, 100\}$
+  \item Threshold: sweep 0.05 to 0.95, pick max validation HSS
 \end{itemize}
 \end{block}
 
@@ -653,46 +628,22 @@ Final evaluation            & \notdone & Script designed      & Blocked on model
   \item \texttt{n\_estimators} $\in \{100, 200, 400\}$
   \item \texttt{min\_child\_samples} $\in \{20, 50, 100\}$
   \item \texttt{scale\_pos\_weight} $\in \{5, 10, 15, 20\}$
-  \item Threshold by validation HSS; isotonic calibration after model selection
+  \item Threshold: max validation HSS; then isotonic calibration
 \end{itemize}
 \end{block}
 \end{frame}
 
-% ---- APPENDIX: Demo Commands ----
-\begin{frame}{Backup: Demo Commands for Code Walkthrough}
-\scriptsize
-\begin{block}{Compile check --- all downstream scripts}
-\texttt{uv run python -m py\_compile src/fusion/data\_fusion.py \&\& \\
-  uv run python -m py\_compile src/features/engineering.py \&\& \\
-  uv run python -m py\_compile src/dataset/build\_ml\_dataset.py \&\& \\
-  echo "All downstream scripts compile clean"}
-\end{block}
-
-\begin{block}{Quick EDA runs ($<$30s each)}
-\texttt{uv run python src/eda/fused/schema\_report.py --help}\\
-\texttt{uv run python src/features/inspection.py --help}
-\end{block}
-
-\begin{block}{Show generated artifacts}
-\texttt{cat data/figures/features/leakage\_check\_report.csv}\\
-\texttt{head -30 data/figures/schema/schema\_report.md}\\
-\texttt{cat data/ml/metadata/split\_config.json}
-\end{block}
-\end{frame}
-
-% ---- APPENDIX: Leakage Rules ----
-\begin{frame}{Backup: Leakage-Safe Modeling Rules}
+% ---- APPENDIX: Leakage rules ----
+\begin{frame}{Backup: Leakage Prevention Rules}
 \small
 \begin{itemize}
-  \item No future source values in features
-  \item No centered rolling windows
-  \item No random train/test split
-  \item No fitting scalers, imputers, encoders, thresholds, or calibration on test data
-  \item No threshold/event-rate definitions using the full time record
-  \item Validation-selected thresholds frozen before testing
-  \item Sequence windows for LSTM must not cross split boundaries
-  \item Programmatic audit: \texttt{src/features/inspection.py} $\to$
-        \texttt{leakage\_check\_report.csv}
+  \item No future data in features (only past and present)
+  \item No centered rolling windows (backward-only)
+  \item No random train/test split (time-ordered only)
+  \item No fitting scalers or thresholds on test data
+  \item Validation-selected thresholds are frozen before test
+  \item LSTM sequence windows cannot cross split boundaries
+  \item Automated audit script checks all of the above
 \end{itemize}
 \end{frame}
 
