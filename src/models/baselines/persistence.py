@@ -1,33 +1,55 @@
 #!/usr/bin/env python3
 """
-* **Description:** Predict the future event label at t+60 using a persistence rule based on the current-time event state available at forecast issue time.
-* **Model:** Persistence baseline
-* rule-based baseline
-* no learned parameters
-* **Model Reasoning:** Persistence is a standard forecasting reference that assumes the near-future state remains the same as the present state. It is the operational must-beat baseline for short-horizon event prediction. 
-* **Expected Input**
-* `data/ml/classification/{train,val,test}.parquet`
-* current-time proxy columns from the engineered feature set, preferring:
-	* `gic_proxy`
-	* otherwise `abs_dbdt_nt_per_min`
-	* otherwise `dbht_mag`
-* **Expected Output**
-* `data/models/persistence`
-* `data/reports/models/persistence`
-* **Evaluation Metric**
-* HSS
-* ROC AUC if a probabilistic score proxy is defined
-* Brier Score
-* Precision/Recall at the fixed persistence threshold
-* **Success Criteria**
-* Establish the must-beat operational baseline for learned classifiers
-* Provide a transparent benchmark stronger than climatology for short-horizon forecasting
-* **Script TODO**
-* Load ML-ready classification splits
-* Identify an allowed current-time disturbance proxy available at issue time
-* Convert the proxy into a persistence event forecast using a documented threshold
-* Emit deterministic predictions and a simple probability proxy
-* Save trained-baseline metadata, predictions, and metrics
+Strict observation-persistence baseline for station-level geomagnetic disturbance classification.
+
+This script implements a strict observation-persistence benchmark using the
+standardized fused feature parquet files together with the official year-based
+split assignment stored in data/ml/standardized/metadata/split_config.json.
+
+Scientific definition
+---------------------
+For each target, the model predicts that the future event state will be the
+same as the current observed local disturbance state at issue time.
+
+Current observed disturbance proxy:
+    B_H(t) = sqrt(supermag_dbn_nt(t)^2 + supermag_dbe_nt(t)^2)
+
+Strict persistence rule:
+    y_pred_future = 1 if B_H(t) >= tau_train else 0
+
+where tau_train is estimated from the training split only using the percentile
+implied by the target name:
+- p95 targets use the 95th percentile of current B_H(t) on train
+- p99 targets use the 99th percentile of current B_H(t) on train
+
+Important properties
+--------------------
+- No fitted classifier is trained.
+- No probability calibration is applied.
+- No validation threshold tuning is applied.
+- The same train-derived current-event threshold is used for train, val, and test.
+- For evaluator compatibility, y_prob is stored as a binary 0/1 persistence
+  output equal to y_pred.
+
+This is intentionally a simple, transparent benchmark. It tests whether learned
+models provide skill beyond the information contained in the present local
+ground magnetic state alone.
+
+Expected outputs
+----------------
+For each target:
+    data/reports/models/persistence/<target>/
+        metrics/metrics_summary.csv
+        metrics/fixed_threshold_summary.csv
+        metrics/station_split_summary.csv
+        predictions/train_predictions.parquet
+        predictions/val_predictions.parquet
+        predictions/test_predictions.parquet
+        model_config.json
+
+And run-level artifacts:
+    data/reports/models/persistence/all_targets_summary.csv
+    data/reports/models/persistence/run_config.json
 """
 
 from __future__ import annotations
@@ -35,59 +57,80 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Iterable
 
 import numpy as np
-import polars as pl
+import pandas as pd
 from sklearn.metrics import (
+    average_precision_score,
+    balanced_accuracy_score,
     brier_score_loss,
     confusion_matrix,
     f1_score,
+    fbeta_score,
+    log_loss,
     precision_score,
     recall_score,
     roc_auc_score,
 )
 
+DEFAULT_STANDARDIZED_ROOT = Path("data/preprocessed/fused/standardized")
+DEFAULT_SPLIT_CONFIG = Path("data/ml/standardized/metadata/split_config.json")
+DEFAULT_OUTPUT_ROOT = Path("data/reports/models/persistence")
 
-DEFAULT_INPUT_ROOT = Path("data/ml/classification")
-DEFAULT_MODEL_DIR = Path("data/models/persistence")
-DEFAULT_REPORT_DIR = Path("data/reports/models/persistence")
-
-TARGET_COL = "y_event_t_plus_60"
-ID_COLS = ["timestamp", "target_time", "station"]
-
-DEFAULT_PROXY_CANDIDATES = [
-    "gic_proxy",
-    "abs_dbdt_nt_per_min",
-    "dbht_mag",
+TARGET_COLS = [
+    "target_geq_p95_30m",
+    "target_geq_p99_30m",
+    "target_geq_p95_60m",
+    "target_geq_p99_60m",
+    "target_geq_p95_120m",
+    "target_geq_p99_120m",
 ]
+
+DEFAULT_GLOB = "*/station_time_features_*.parquet"
+ID_COLS = ["timestamp", "station", "year", "month", "yyyymm", "split"]
+
+DBN_COL = "supermag_dbn_nt"
+DBE_COL = "supermag_dbe_nt"
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Persistence baseline for one-hour-ahead event classification."
+        description="Strict observation-persistence baseline using standardized fused feature parquet files and split_config.json."
     )
-    parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT)
-    parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
-    parser.add_argument("--report-dir", type=Path, default=DEFAULT_REPORT_DIR)
+    parser.add_argument("--standardized-root", type=Path, default=DEFAULT_STANDARDIZED_ROOT)
+    parser.add_argument("--split-config", type=Path, default=DEFAULT_SPLIT_CONFIG)
+    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument(
-        "--proxy-col",
+        "--glob-pattern",
+        type=str,
+        default=DEFAULT_GLOB,
+        help="Glob under standardized-root used to discover monthly parquet files.",
+    )
+    parser.add_argument(
+        "--targets",
+        nargs="*",
+        default=None,
+        help="Optional subset of targets to evaluate.",
+    )
+    parser.add_argument(
+        "--station",
         type=str,
         default=None,
-        help="Optional explicit current-time proxy column to use for persistence.",
+        help="Optional single-station filter.",
     )
     parser.add_argument(
-        "--event-threshold",
-        type=float,
-        default=2.0,
-        help="Threshold applied to the current-time proxy to create the persistence event forecast.",
+        "--years",
+        nargs="*",
+        type=int,
+        default=None,
+        help="Optional subset of years to include before split assignment.",
     )
     parser.add_argument(
-        "--probability-mode",
-        choices=["binary", "scaled"],
-        default="binary",
-        help="How to emit probability-like scores: binary uses {0,1}; scaled clips proxy/threshold to [0,1].",
+        "--force",
+        action="store_true",
+        help="Overwrite existing outputs if present.",
     )
-    parser.add_argument("--force", action="store_true", help="Overwrite existing outputs.")
     return parser.parse_args()
 
 
@@ -95,199 +138,418 @@ def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def load_split(path: Path) -> pl.DataFrame:
-    if not path.exists():
-        raise FileNotFoundError(f"Missing split file: {path}")
-    df = pl.read_parquet(path)
-
-    required = set(ID_COLS + [TARGET_COL])
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(f"Missing required columns in {path}: {sorted(missing)}")
-
-    return df
-
-
-def choose_proxy_column(df: pl.DataFrame, explicit_proxy: str | None) -> str:
-    cols = set(df.columns)
-
-    if explicit_proxy is not None:
-        if explicit_proxy not in cols:
-            raise ValueError(f"Requested proxy column not found: {explicit_proxy}")
-        return explicit_proxy
-
-    for candidate in DEFAULT_PROXY_CANDIDATES:
-        if candidate in cols:
-            return candidate
-
-    raise ValueError(
-        "No persistence proxy column found. Tried: "
-        + ", ".join(DEFAULT_PROXY_CANDIDATES)
-        + ". Pass --proxy-col explicitly if needed."
-    )
+def choose_targets(requested: list[str] | None) -> list[str]:
+    if not requested:
+        return list(TARGET_COLS)
+    bad = sorted(set(requested) - set(TARGET_COLS))
+    if bad:
+        raise ValueError(f"Unknown targets requested: {bad}")
+    return list(requested)
 
 
 def heidke_skill_score(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-    numerator = 2.0 * (tp * tn - fn * fp)
-    denominator = (tp + fn) * (fn + tn) + (tp + fp) * (fp + tn)
+    numerator = 2 * (tp * tn - fp * fn)
+    denominator = ((tp + fn) * (fn + tn)) + ((tp + fp) * (fp + tn))
     if denominator == 0:
-        return 0.0
+        return float("nan")
     return float(numerator / denominator)
 
 
-def safe_roc_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float | None:
-    if len(np.unique(y_true)) < 2:
-        return None
+def safe_pr_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    if np.unique(y_true).size < 2:
+        return float("nan")
+    return float(average_precision_score(y_true, y_prob))
+
+
+def safe_roc_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    if np.unique(y_true).size < 2:
+        return float("nan")
     return float(roc_auc_score(y_true, y_prob))
 
 
-def make_probability_proxy(proxy_values: np.ndarray, threshold: float, mode: str) -> np.ndarray:
-    if mode == "binary":
-        return (proxy_values >= threshold).astype(np.float64)
-
-    scaled = proxy_values / threshold
-    scaled = np.clip(scaled, 0.0, 1.0)
-    scaled = np.nan_to_num(scaled, nan=0.0, posinf=1.0, neginf=0.0)
-    return scaled.astype(np.float64)
+def safe_log_loss(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    y_prob = np.clip(y_prob, 1e-9, 1.0 - 1e-9)
+    return float(log_loss(y_true, y_prob, labels=[0, 1]))
 
 
-def evaluate_predictions(
-    df: pl.DataFrame,
-    *,
-    split_name: str,
-    proxy_col: str,
-    event_threshold: float,
-    probability_mode: str,
-) -> tuple[pl.DataFrame, dict]:
-    y_true = df[TARGET_COL].cast(pl.Int8).to_numpy()
-    proxy = df[proxy_col].cast(pl.Float64).fill_null(0.0).to_numpy()
+def compute_classification_metrics(
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    threshold: float = 0.5,
+) -> dict[str, float]:
+    y_true = np.asarray(y_true, dtype=int)
+    y_prob = np.asarray(y_prob, dtype=float)
+    y_pred = (y_prob >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
 
-    y_pred = (proxy >= event_threshold).astype(np.int8)
-    y_prob = make_probability_proxy(proxy, event_threshold, probability_mode)
+    return {
+        "threshold": float(threshold),
+        "rows": int(len(y_true)),
+        "event_rate": float(np.mean(y_true)),
+        "pred_rate": float(np.mean(y_pred)),
+        "precision": float(precision_score(y_true, y_pred, zero_division=0)),
+        "recall": float(recall_score(y_true, y_pred, zero_division=0)),
+        "f1": float(f1_score(y_true, y_pred, zero_division=0)),
+        "f2": float(fbeta_score(y_true, y_pred, beta=2, zero_division=0)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        "pr_auc": safe_pr_auc(y_true, y_prob),
+        "roc_auc": safe_roc_auc(y_true, y_prob),
+        "brier": float(brier_score_loss(y_true, y_prob)),
+        "log_loss": safe_log_loss(y_true, y_prob),
+        "hss": heidke_skill_score(y_true, y_pred),
+        "tn": int(tn),
+        "fp": int(fp),
+        "fn": int(fn),
+        "tp": int(tp),
+    }
 
-    pred_df = df.select(ID_COLS + [TARGET_COL]).with_columns(
-        [
-            pl.Series("persistence_proxy_value", proxy),
-            pl.Series("y_prob", y_prob),
-            pl.Series("y_pred", y_pred),
-            pl.lit(split_name).alias("split"),
-            pl.lit("persistence").alias("model"),
-            pl.lit(proxy_col).alias("proxy_col"),
-            pl.lit(event_threshold).alias("proxy_threshold"),
-        ]
+
+def parse_target_spec(target_col: str) -> tuple[float, int]:
+    parts = target_col.split("_")
+    percentile_token = next((p for p in parts if p.startswith("p")), None)
+    horizon_token = next((p for p in parts if p.endswith("m")), None)
+    if percentile_token is None or horizon_token is None:
+        raise ValueError(f"Could not parse target specification from '{target_col}'")
+    percentile = float(percentile_token[1:]) / 100.0
+    horizon_minutes = int(horizon_token[:-1])
+    return percentile, horizon_minutes
+
+
+def discover_files(root: Path, glob_pattern: str) -> list[Path]:
+    paths = sorted(root.glob(glob_pattern))
+    if not paths:
+        raise FileNotFoundError(f"No parquet files found under {root} with pattern '{glob_pattern}'")
+    return paths
+
+
+def load_split_config(path: Path) -> dict[int, str]:
+    if not path.exists():
+        raise FileNotFoundError(path)
+    payload = json.loads(path.read_text())
+    strategy = payload.get("strategy")
+    if strategy != "year":
+        raise ValueError(f"Unsupported split strategy '{strategy}'. Expected 'year'.")
+    year_assignments = payload.get("year_assignments", {})
+    if not year_assignments:
+        raise ValueError("split_config.json is missing year_assignments.")
+    return {int(k): str(v) for k, v in year_assignments.items()}
+
+
+def require_columns(df: pd.DataFrame, columns: Iterable[str], context: str) -> None:
+    missing = [c for c in columns if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns in {context}: {missing}")
+
+
+def load_standardized_frames(
+    standardized_root: Path,
+    glob_pattern: str,
+    station: str | None,
+    years: list[int] | None,
+    split_map: dict[int, str],
+) -> pd.DataFrame:
+    paths = discover_files(standardized_root, glob_pattern)
+    frames: list[pd.DataFrame] = []
+
+    for path in paths:
+        df = pd.read_parquet(path)
+
+        require_columns(
+            df,
+            ["timestamp", "station", "year", DBN_COL, DBE_COL] + TARGET_COLS,
+            context=str(path),
+        )
+
+        if station is not None:
+            df = df.loc[df["station"] == station].copy()
+        if years is not None:
+            df = df.loc[df["year"].isin(years)].copy()
+
+        df["year"] = pd.to_numeric(df["year"], errors="coerce").astype("Int64")
+        df = df.loc[df["year"].notna()].copy()
+        df["year"] = df["year"].astype(int)
+
+        df["split"] = df["year"].map(split_map)
+        df = df.loc[df["split"].notna()].copy()
+
+        if not df.empty:
+            frames.append(df)
+
+    if not frames:
+        raise ValueError("No rows available after applying station/year filters and split assignment.")
+
+    out = pd.concat(frames, ignore_index=True)
+    out["timestamp"] = pd.to_datetime(out["timestamp"], utc=False, errors="coerce")
+    out = out.sort_values(["timestamp", "station"], kind="stable").reset_index(drop=True)
+    return out
+
+
+def build_horizontal_perturbation_proxy(df: pd.DataFrame) -> np.ndarray:
+    dbn = pd.to_numeric(df[DBN_COL], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    dbe = pd.to_numeric(df[DBE_COL], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    return np.sqrt(dbn**2 + dbe**2)
+
+
+def build_strict_persistence_outputs(
+    source_values: np.ndarray,
+    current_event_threshold: float,
+) -> np.ndarray:
+    src = np.nan_to_num(np.asarray(source_values, dtype=float), nan=0.0)
+    return (src >= float(current_event_threshold)).astype(float)
+
+
+def save_predictions(
+    df_ids: pd.DataFrame,
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    threshold: float,
+    source_values: np.ndarray,
+    out_path: Path,
+    target_col: str,
+    source_name: str,
+    current_event_threshold: float,
+) -> None:
+    out = df_ids.copy()
+    out[target_col] = np.asarray(y_true, dtype=int)
+    out[source_name] = np.asarray(source_values, dtype=float)
+    out["current_event_threshold"] = float(current_event_threshold)
+    out["y_prob"] = np.asarray(y_prob, dtype=float)
+    out["y_pred"] = (out["y_prob"].to_numpy() >= threshold).astype(int)
+    out.to_parquet(out_path, index=False)
+
+
+def evaluate_target(
+    standardized_df: pd.DataFrame,
+    output_root: Path,
+    target_col: str,
+    force: bool,
+) -> dict[str, object]:
+    out_root = output_root / target_col
+    if out_root.exists() and not force:
+        raise FileExistsError(f"Output path already exists: {out_root}. Use --force to overwrite.")
+
+    metrics_dir = out_root / "metrics"
+    preds_dir = out_root / "predictions"
+    ensure_dir(metrics_dir)
+    ensure_dir(preds_dir)
+
+    require_columns(
+        standardized_df,
+        ["split", target_col, DBN_COL, DBE_COL, "timestamp", "station", "year"],
+        context=f"standardized dataframe for {target_col}",
     )
 
-    metrics = {
+    train_df = standardized_df.loc[standardized_df["split"] == "train"].copy()
+    val_df = standardized_df.loc[standardized_df["split"] == "val"].copy()
+    test_df = standardized_df.loc[standardized_df["split"] == "test"].copy()
+
+    if train_df.empty or val_df.empty or test_df.empty:
+        raise ValueError(
+            f"Target {target_col} requires non-empty train/val/test splits after year assignment."
+        )
+
+    y_train = pd.to_numeric(train_df[target_col], errors="coerce").fillna(0).astype(int).to_numpy()
+    y_val = pd.to_numeric(val_df[target_col], errors="coerce").fillna(0).astype(int).to_numpy()
+    y_test = pd.to_numeric(test_df[target_col], errors="coerce").fillna(0).astype(int).to_numpy()
+
+    src_train = build_horizontal_perturbation_proxy(train_df)
+    src_val = build_horizontal_perturbation_proxy(val_df)
+    src_test = build_horizontal_perturbation_proxy(test_df)
+
+    percentile, horizon_minutes = parse_target_spec(target_col)
+    finite_train = src_train[np.isfinite(src_train)]
+    if finite_train.size == 0:
+        raise ValueError(f"No finite train values available for persistence source on {target_col}.")
+
+    current_event_threshold = float(np.quantile(finite_train, percentile))
+
+    train_prob = build_strict_persistence_outputs(src_train, current_event_threshold)
+    val_prob = build_strict_persistence_outputs(src_val, current_event_threshold)
+    test_prob = build_strict_persistence_outputs(src_test, current_event_threshold)
+
+    fixed_threshold = 0.5
+    train_metrics = compute_classification_metrics(y_train, train_prob, fixed_threshold)
+    val_metrics = compute_classification_metrics(y_val, val_prob, fixed_threshold)
+    test_metrics = compute_classification_metrics(y_test, test_prob, fixed_threshold)
+
+    id_keep = [c for c in ID_COLS if c in standardized_df.columns]
+    source_name = "supermag_horizontal_perturbation_proxy"
+
+    save_predictions(
+        train_df[id_keep],
+        y_train,
+        train_prob,
+        fixed_threshold,
+        src_train,
+        preds_dir / "train_predictions.parquet",
+        target_col,
+        source_name,
+        current_event_threshold,
+    )
+    save_predictions(
+        val_df[id_keep],
+        y_val,
+        val_prob,
+        fixed_threshold,
+        src_val,
+        preds_dir / "val_predictions.parquet",
+        target_col,
+        source_name,
+        current_event_threshold,
+    )
+    save_predictions(
+        test_df[id_keep],
+        y_test,
+        test_prob,
+        fixed_threshold,
+        src_test,
+        preds_dir / "test_predictions.parquet",
+        target_col,
+        source_name,
+        current_event_threshold,
+    )
+
+    threshold_summary = pd.DataFrame(
+        [
+            {
+                "target": target_col,
+                "horizon_minutes": horizon_minutes,
+                "percentile": percentile,
+                "current_event_threshold": current_event_threshold,
+                "prediction_threshold": fixed_threshold,
+                "source_definition": "sqrt(supermag_dbn_nt^2 + supermag_dbe_nt^2)",
+                "prediction_rule": "strict persistence",
+            }
+        ]
+    )
+    threshold_summary.to_csv(metrics_dir / "fixed_threshold_summary.csv", index=False)
+
+    summary_df = pd.concat(
+        [
+            pd.DataFrame([{"target": target_col, "split": "train", **train_metrics}]),
+            pd.DataFrame([{"target": target_col, "split": "val", **val_metrics}]),
+            pd.DataFrame([{"target": target_col, "split": "test", **test_metrics}]),
+        ],
+        ignore_index=True,
+    )
+    summary_df.to_csv(metrics_dir / "metrics_summary.csv", index=False)
+
+    station_split_summary = (
+        pd.concat(
+            [
+                train_df.assign(_split="train"),
+                val_df.assign(_split="val"),
+                test_df.assign(_split="test"),
+            ],
+            ignore_index=True,
+        )
+        .assign(supermag_horizontal_perturbation_proxy=lambda d: build_horizontal_perturbation_proxy(d))
+        .groupby(["station", "_split"], dropna=False)
+        .agg(
+            rows=(target_col, "size"),
+            event_rate=(target_col, "mean"),
+            source_mean=("supermag_horizontal_perturbation_proxy", "mean"),
+            source_std=("supermag_horizontal_perturbation_proxy", "std"),
+        )
+        .reset_index()
+        .rename(columns={"_split": "split"})
+    )
+    station_split_summary.to_csv(metrics_dir / "station_split_summary.csv", index=False)
+
+    config = {
         "model": "persistence",
-        "split": split_name,
-        "rows": int(len(df)),
-        "proxy_col": proxy_col,
-        "proxy_threshold": float(event_threshold),
-        "probability_mode": probability_mode,
-        "event_rate_true": float(y_true.mean()) if len(y_true) else None,
-        "event_rate_pred": float(y_pred.mean()) if len(y_pred) else None,
-        "brier_score": float(brier_score_loss(y_true, y_prob)) if len(y_true) else None,
-        "roc_auc": safe_roc_auc(y_true, y_prob),
-        "precision": float(precision_score(y_true, y_pred, zero_division=0)) if len(y_true) else None,
-        "recall": float(recall_score(y_true, y_pred, zero_division=0)) if len(y_true) else None,
-        "f1": float(f1_score(y_true, y_pred, zero_division=0)) if len(y_true) else None,
-        "hss": float(heidke_skill_score(y_true, y_pred)) if len(y_true) else None,
+        "target": target_col,
+        "source_definition": "sqrt(supermag_dbn_nt^2 + supermag_dbe_nt^2)",
+        "prediction_rule": "strict persistence: y_pred = 1 if source >= current_event_threshold else 0",
+        "current_event_threshold": current_event_threshold,
+        "prediction_threshold": fixed_threshold,
+        "target_percentile": percentile,
+        "train_metrics": train_metrics,
+        "val_metrics": val_metrics,
+        "test_metrics": test_metrics,
     }
-    return pred_df, metrics
+    (out_root / "model_config.json").write_text(json.dumps(config, indent=2, default=str))
 
-
-def save_json(path: Path, payload: dict, force: bool) -> None:
-    if path.exists() and not force:
-        raise FileExistsError(f"Refusing to overwrite existing file: {path}")
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    return {
+        "target": target_col,
+        "source_definition": "supermag_horizontal_perturbation_proxy",
+        "prediction_rule": "strict persistence",
+        "current_event_threshold": current_event_threshold,
+        "selected_threshold": fixed_threshold,
+        "train_f2": train_metrics["f2"],
+        "val_f2": val_metrics["f2"],
+        "test_f2": test_metrics["f2"],
+        "train_pr_auc": train_metrics["pr_auc"],
+        "val_pr_auc": val_metrics["pr_auc"],
+        "test_pr_auc": test_metrics["pr_auc"],
+        "train_brier": train_metrics["brier"],
+        "val_brier": val_metrics["brier"],
+        "test_brier": test_metrics["brier"],
+        "train_hss": train_metrics["hss"],
+        "val_hss": val_metrics["hss"],
+        "test_hss": test_metrics["hss"],
+    }
 
 
 def main() -> None:
     args = parse_args()
+    ensure_dir(args.output_root)
 
-    ensure_dir(args.model_dir)
-    ensure_dir(args.report_dir)
-    ensure_dir(args.report_dir / "metrics")
+    split_map = load_split_config(args.split_config)
+    targets = choose_targets(args.targets)
 
-    train_df = load_split(args.input_root / "train.parquet")
-    val_df = load_split(args.input_root / "val.parquet")
-    test_df = load_split(args.input_root / "test.parquet")
-
-    proxy_col = choose_proxy_column(train_df, args.proxy_col)
-
-    val_pred_df, val_metrics = evaluate_predictions(
-        val_df,
-        split_name="val",
-        proxy_col=proxy_col,
-        event_threshold=args.event_threshold,
-        probability_mode=args.probability_mode,
-    )
-    test_pred_df, test_metrics = evaluate_predictions(
-        test_df,
-        split_name="test",
-        proxy_col=proxy_col,
-        event_threshold=args.event_threshold,
-        probability_mode=args.probability_mode,
+    standardized_df = load_standardized_frames(
+        standardized_root=args.standardized_root,
+        glob_pattern=args.glob_pattern,
+        station=args.station,
+        years=args.years,
+        split_map=split_map,
     )
 
-    val_pred_path = args.report_dir / "val_predictions.parquet"
-    test_pred_path = args.report_dir / "test_predictions.parquet"
-    metrics_json_path = args.report_dir / "metrics" / "metrics.json"
-    summary_csv_path = args.report_dir / "metrics" / "metrics_summary.csv"
-    model_json_path = args.model_dir / "persistence_config.json"
-
-    existing = [
-        p for p in [val_pred_path, test_pred_path, metrics_json_path, summary_csv_path, model_json_path] if p.exists()
-    ]
-    if existing and not args.force:
-        raise FileExistsError(
-            "One or more output files already exist. Re-run with --force to overwrite:\n"
-            + "\n".join(str(p) for p in existing)
+    rows: list[dict[str, object]] = []
+    for target_col in targets:
+        result = evaluate_target(
+            standardized_df=standardized_df,
+            output_root=args.output_root,
+            target_col=target_col,
+            force=args.force,
+        )
+        rows.append(result)
+        print(
+            f"[ok] {target_col} | "
+            f"source={result['source_definition']} | "
+            f"rule={result['prediction_rule']} | "
+            f"curr_thr={result['current_event_threshold']:.6f} | "
+            f"pred_thr={result['selected_threshold']:.2f} | "
+            f"val_f2={result['val_f2']:.6f} | "
+            f"test_f2={result['test_f2']:.6f}"
         )
 
-    val_pred_df.write_parquet(val_pred_path)
-    test_pred_df.write_parquet(test_pred_path)
+    summary_df = pd.DataFrame(rows).sort_values("target").reset_index(drop=True)
+    summary_df.to_csv(args.output_root / "all_targets_summary.csv", index=False)
 
-    metrics_rows = [val_metrics, test_metrics]
-    pl.DataFrame(metrics_rows).write_csv(summary_csv_path)
+    run_config = {
+        "model": "persistence",
+        "standardized_root": str(args.standardized_root),
+        "split_config": str(args.split_config),
+        "glob_pattern": args.glob_pattern,
+        "output_root": str(args.output_root),
+        "targets": targets,
+        "station": args.station,
+        "years": args.years,
+        "source_definition": "sqrt(supermag_dbn_nt^2 + supermag_dbe_nt^2)",
+        "prediction_rule": "strict persistence: y_pred = 1 if source >= current_event_threshold else 0",
+        "prediction_threshold": 0.5,
+    }
+    (args.output_root / "run_config.json").write_text(json.dumps(run_config, indent=2, default=str))
 
-    save_json(
-        metrics_json_path,
-        {
-            "model": "persistence",
-            "proxy_col": proxy_col,
-            "proxy_threshold": args.event_threshold,
-            "probability_mode": args.probability_mode,
-            "val_metrics": val_metrics,
-            "test_metrics": test_metrics,
-        },
-        force=args.force,
-    )
-
-    save_json(
-        model_json_path,
-        {
-            "model": "persistence",
-            "proxy_col": proxy_col,
-            "proxy_threshold": args.event_threshold,
-            "probability_mode": args.probability_mode,
-            "input_root": str(args.input_root),
-            "report_dir": str(args.report_dir),
-        },
-        force=args.force,
-    )
-
-    print("Done.")
-    print(f"Persistence proxy column: {proxy_col}")
-    print(f"Proxy threshold: {args.event_threshold:.6f}")
-    print(f"Probability mode: {args.probability_mode}")
-    print(f"Validation predictions: {val_pred_path}")
-    print(f"Test predictions: {test_pred_path}")
-    print(f"Metrics summary: {summary_csv_path}")
-    print(f"Model config: {model_json_path}")
+    print("\nDone.")
+    print(f"Targets evaluated: {len(targets)}")
+    print(f"Artifacts: {args.output_root}")
 
 
 if __name__ == "__main__":
     main()
+
 

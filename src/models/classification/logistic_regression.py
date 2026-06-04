@@ -1,41 +1,65 @@
-# =========================
-# src/models/classification/logistic_regression.py
-# =========================
 #!/usr/bin/env python3
 """
-* **Description:** Linear probabilistic classifier on the engineered feature matrix with L2 regularization.
-* **Model:** Logistic Regression
-* `sklearn`
-* `solver='saga'`
-* `class_weight='balanced'`
-* regularization strength tuned on validation HSS
-* **Model Reasoning:** Establishes the linear ceiling and provides an interpretable coefficient-level view of which features contribute.
-* **Expected Input**
-* `data/ml/classification/{train,val,test}.parquet`
-* `data/ml/metadata/feature_columns.json` if present
-* climatology baseline metrics from:
-	* `data/models/climatology/climatology_baseline.json`
-* **Expected Output**
-* `data/models/logistic_regression`
-* `data/reports/models/logistic_regression`
-* **Evaluation Metric**
-* HSS
-* ROC AUC
-* Brier Skill Score
-* Precision/Recall at HSS-optimal threshold
-* **Success Criteria**
-* Outperform persistence
-* Provide a stable linear comparison point for LightGBM and LSTM
-* **Script TODO**
-* Load ML-ready classification splits
-* Build preprocessing pipeline:
-	* median imputation if needed
-	* scaling
-	* optional station one-hot encoding if station is retained as a categorical feature
-* Tune regularization strength on validation HSS
-* Sweep decision threshold on validation set
-* Save trained model
-* Save predictions, coefficients, metrics, and selected threshold
+Train logistic regression classifiers on the standardized station-time ML datasets.
+
+Purpose
+-------
+This script trains and evaluates binary logistic regression models for the six
+canonical classification targets produced by the standardized ML dataset builder:
+
+    - target_geq_p95_30m
+    - target_geq_p99_30m
+    - target_geq_p95_60m
+    - target_geq_p99_60m
+    - target_geq_p95_120m
+    - target_geq_p99_120m
+
+Design notes
+------------
+- Classification only; this script assumes one directory per target:
+      data/ml/standardized/<target>/{train,val,test}.parquet
+- Supports either the full feature set from metadata/feature_columns.json or an
+  externally supplied reduced feature list JSON/CSV.
+- Uses a train-only preprocessing pipeline:
+      median imputation -> standard scaling -> logistic regression
+- Selects inverse regularization strength C using validation performance.
+- Selects a probability threshold on the validation set using a chosen metric
+  (default F2), then evaluates that threshold on test.
+- Writes per-target metrics, threshold grids, hyperparameter trials,
+  coefficients, predictions, and serialized model artifacts.
+- Designed as a clean first trainable baseline after climatology.
+
+Why logistic regression here
+----------------------------
+Logistic regression is a strong tabular baseline for standardized numeric
+features. It is simple to audit, fast to train, and easy to inspect through
+coefficients. For your pipeline, it is especially useful as the first check that
+the cleaned feature stack provides real predictive signal beyond climatology.
+
+Expected input layout
+---------------------
+data/ml/standardized/
+    metadata/
+        feature_columns.json
+    target_geq_p95_30m/
+        train.parquet
+        val.parquet
+        test.parquet
+    ...
+    target_geq_p99_120m/
+        train.parquet
+        val.parquet
+        test.parquet
+
+Output layout
+-------------
+data/reports/models/logistic_regression/
+    summary_metrics.csv
+    target_geq_p95_30m/
+        artifacts/
+        metrics/
+        predictions/
+    ...
 """
 
 from __future__ import annotations
@@ -48,605 +72,610 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import polars as pl
-from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
+    average_precision_score,
+    balanced_accuracy_score,
     brier_score_loss,
     confusion_matrix,
     f1_score,
+    fbeta_score,
+    log_loss,
     precision_score,
     recall_score,
     roc_auc_score,
 )
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import StandardScaler
 
+DEFAULT_DATA_ROOT = Path("data/ml/standardized")
+DEFAULT_OUTPUT_ROOT = Path("data/reports/models/logistic_regression")
+DEFAULT_METADATA_DIRNAME = "metadata"
 
-DEFAULT_INPUT_ROOT = Path("data/ml/classification")
-DEFAULT_METADATA_ROOT = Path("data/ml/metadata")
-DEFAULT_MODEL_DIR = Path("data/models/logistic_regression")
-DEFAULT_REPORT_DIR = Path("data/reports/models/logistic_regression")
+TRAIN_FILE = "train.parquet"
+VAL_FILE = "val.parquet"
+TEST_FILE = "test.parquet"
 
-TARGET_COL = "y_event_t_plus_60"
-ID_COLS = ["timestamp", "target_time", "station"]
-DROP_FEATURE_COLS = {TARGET_COL, "y_gic_proxy_t_plus_60", "forecast_horizon_min", "split"}
-
-# Feature-view definitions (frozen for experiment matrix)
-# Curated driver-only: 30 physically motivated columns; no redundant lag/roll variants.
-# Selection rationale: one representative lag per physical family at the key
-# propagation timescales (30 min, 60 min). Eliminates 178 redundant lag/roll
-# columns that caused OOM at 208 cols × 13M rows.
-CURATED_DRIVER: list[str] = [
-    # L1 solar wind — IMF
-    "bz_gsm_nT",               # primary coupling driver
-    "bz_gsm_nT_lag30m",        # 30-min memory
-    "bz_gsm_nT_lag60m",        # 60-min memory
-    "bz_gsm_nT_rollmin_60m",   # worst southward in past hour
-    "bz_south_nT",             # rectified southward component
-    "bt_nT",                   # total IMF magnitude
-    # L1 solar wind — plasma
-    "speed_km_s",
-    "speed_km_s_lag60m",
-    "speed_km_s_rollmean_60m",
-    "flow_pressure_nPa",
-    "flow_pressure_nPa_lag30m",
-    "proton_density_n_cc",
-    # Derived coupling functions
-    "newell_phi",              # V^(4/3) Bt^(2/3) sin^(8/3)(theta/2)
-    "ey_mV_m",                 # interplanetary electric field proxy
-    # GOES XRS — solar X-ray flux
-    "xrs_xrsb_flux",           # 1-8 Å soft X-ray
-    "xrs_xrsb_flux_lag60m",
-    "xrs_xrsa_flux",           # 0.5-4 Å hard X-ray
-    "xrs_flux_ratio",          # spectral hardness
-    # GOES magnetometer — GEO in-situ
-    "gmag_b_gsm_z",            # Bz in GSM (tail stretching)
-    "gmag_b_gsm_z_lag30m",
-    "gmag_b_gsm_x",            # Bx in GSM (equatorial current sheet)
-    # Swarm LEO — CHAOS-model residuals (FAC proxy)
-    "swarm_residual_total_b_north_nT",
-    "swarm_residual_total_b_east_nT",
-    # Station geometry
-    "mlt_sin",                 # magnetic local time (cyclic encoding)
-    "mlt_cos",
-    "mlt_hour",                # raw MLT (tree splits)
-    "doy_sin",                 # day-of-year seasonality
-    "doy_cos",
-    "sza_deg",                 # solar zenith angle
-    "glat_deg",                # geographic latitude
+TARGET_COLS = [
+    "target_geq_p95_30m",
+    "target_geq_p99_30m",
+    "target_geq_p95_60m",
+    "target_geq_p99_60m",
+    "target_geq_p95_120m",
+    "target_geq_p99_120m",
 ]
 
-# Hybrid extra: 10 curated short-window ground-memory columns added on top of
-# CURATED_DRIVER. Window capped at 60 min — strictly shorter than the 60-min
-# forecast horizon, ensuring no leakage.
-HYBRID_EXTRA_COLS: list[str] = [
-    "abs_dbdt_nt_per_min",
-    "abs_dbdt_nt_per_min_lag1m",
-    "abs_dbdt_nt_per_min_lag5m",
-    "abs_dbdt_nt_per_min_lag10m",
-    "abs_dbdt_nt_per_min_lag30m",
-    "abs_dbdt_nt_per_min_lag60m",
-    "abs_dbdt_nt_per_min_rollmax_5m",
-    "abs_dbdt_nt_per_min_rollmax_10m",
-    "abs_dbdt_nt_per_min_rollmax_30m",
-    "gic_proxy",
-]
+ID_COLS = ["timestamp", "station", "year", "month", "yyyymm"]
+THRESHOLD_GRID = np.round(np.arange(0.05, 0.951, 0.05), 2)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train and evaluate leakage-safe logistic regression classifier."
-    )
-    parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT)
-    parser.add_argument("--metadata-root", type=Path, default=DEFAULT_METADATA_ROOT)
-    parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
-    parser.add_argument("--report-dir", type=Path, default=DEFAULT_REPORT_DIR)
-    parser.add_argument(
-        "--c-grid",
-        type=float,
-        nargs="+",
-        default=[0.01, 0.1, 1.0, 3.0, 10.0],
-        help="Inverse regularization strengths to test.",
+        description="Train logistic regression classifiers on standardized six-target station-time datasets."
     )
     parser.add_argument(
-        "--max-iter",
+        "--data-root",
+        type=Path,
+        default=DEFAULT_DATA_ROOT,
+        help="Root directory containing metadata/ and one subdirectory per target with train/val/test parquet files.",
+    )
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=DEFAULT_OUTPUT_ROOT,
+        help="Directory for saved models, predictions, metrics, and configs.",
+    )
+    parser.add_argument(
+        "--targets",
+        nargs="*",
+        default=None,
+        help="Optional subset of targets to run. Defaults to all canonical targets.",
+    )
+    parser.add_argument(
+        "--feature-columns-json",
+        type=Path,
+        default=None,
+        help="Optional explicit path to metadata/feature_columns.json.",
+    )
+    parser.add_argument(
+        "--reduced-features-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file containing a reduced shared feature list.",
+    )
+    parser.add_argument(
+        "--reduced-features-csv",
+        type=Path,
+        default=None,
+        help="Optional CSV containing reduced candidate features. The script will use a 'feature' column if present.",
+    )
+    parser.add_argument(
+        "--top-k-features",
         type=int,
-        default=2000,
-        help="Maximum iterations for solver convergence.",
+        default=None,
+        help="Optional cap applied after loading reduced features. Ignored when no reduced feature file is supplied.",
     )
     parser.add_argument(
-        "--include-station",
-        action="store_true",
-        help="Include station as a one-hot categorical feature.",
-    )
-    parser.add_argument(
-        "--threshold-grid-size",
-        type=int,
-        default=81,
-        help="Number of thresholds between 0.10 and 0.90 to test on validation.",
-    )
-    parser.add_argument(
-        "--feature-view",
-        choices=["all", "driver_only", "hybrid"],
-        default="driver_only",
-        help=(
-            "Feature view to use. "
-            "'driver_only' uses 30 curated physics-motivated columns (no ground history). "
-            "'hybrid' adds 10 curated ground-memory columns to driver_only. "
-            "'all' uses all 263 columns from feature_columns.json."
-        ),
-    )
-    parser.add_argument(
-        "--train-sample-n",
+        "--max-train-rows",
         type=int,
         default=2_000_000,
-        help=(
-            "Max training rows to use (stratified by label). "
-            "Prevents OOM on large datasets. Set to 0 to use all rows."
-        ),
+        help="Optional cap on training rows for faster fitting. Uses current parquet ordering.",
     )
-    parser.add_argument("--force", action="store_true", help="Overwrite existing outputs.")
+    parser.add_argument(
+        "--max-val-rows",
+        type=int,
+        default=None,
+        help="Optional cap on validation rows.",
+    )
+    parser.add_argument(
+        "--max-test-rows",
+        type=int,
+        default=None,
+        help="Optional cap on test rows.",
+    )
+    parser.add_argument(
+        "--c-grid",
+        nargs="*",
+        type=float,
+        default=[0.01, 0.1, 1.0, 3.0],
+        help="Grid of inverse regularization strengths C to search.",
+    )
+    parser.add_argument(
+        "--threshold-metric",
+        choices=["f1", "f2", "balanced_accuracy"],
+        default="f2",
+        help="Metric used on validation set to choose classification threshold.",
+    )
+    parser.add_argument(
+        "--solver",
+        type=str,
+        default="lbfgs",
+        help="scikit-learn LogisticRegression solver.",
+    )
+    parser.add_argument(
+        "--class-weight",
+        type=str,
+        default="balanced",
+        help="Class weight strategy, e.g. 'balanced' or 'none'.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing outputs.",
+    )
     return parser.parse_args()
-
-
-def apply_feature_view(cols: list[str], feature_view: str) -> list[str]:
-    """Return the feature columns for the requested view.
-
-    Args:
-        cols: Full feature column list from feature_columns.json.
-        feature_view: One of 'all', 'driver_only', or 'hybrid'.
-
-    Returns:
-        Filtered list: driver_only uses the frozen 30-column curated set;
-        hybrid appends 10 curated ground-memory columns; all returns cols as-is.
-    """
-    if feature_view == "all":
-        return cols
-
-    # driver_only: explicit curated set (intersected with available cols)
-    driver_cols = [c for c in CURATED_DRIVER if c in cols]
-
-    if feature_view == "driver_only":
-        return driver_cols
-
-    # hybrid: curated driver + curated ground-memory extras
-    extra = [c for c in HYBRID_EXTRA_COLS if c in cols]
-    return driver_cols + extra
-
-
-def stratified_sample_train(
-    df: pd.DataFrame, target_col: str, n: int, random_state: int = 42
-) -> pd.DataFrame:
-    """Return a stratified subsample of the training DataFrame.
-
-    Samples proportionally from positive and negative classes to preserve
-    the class ratio. Safe when n >= number of rows (returns full df).
-
-    Args:
-        df: Full training DataFrame.
-        target_col: Binary label column name.
-        n: Maximum number of rows to sample.
-        random_state: Random seed for reproducibility.
-
-    Returns:
-        Subsampled DataFrame with the same class ratio as the input.
-    """
-    if n <= 0 or n >= len(df):
-        return df
-
-    pos = df[df[target_col] == 1]
-    neg = df[df[target_col] == 0]
-    rate = pos.shape[0] / len(df)
-    n_pos = min(int(n * rate), len(pos))
-    n_neg = min(n - n_pos, len(neg))
-
-    sampled_pos = pos.sample(n=n_pos, random_state=random_state)
-    sampled_neg = neg.sample(n=n_neg, random_state=random_state)
-    return pd.concat([sampled_pos, sampled_neg]).sample(frac=1, random_state=random_state).reset_index(drop=True)
 
 
 def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def load_split(path: Path) -> pl.DataFrame:
-    if not path.exists():
-        raise FileNotFoundError(f"Missing split file: {path}")
-    return pl.read_parquet(path)
-
-def load_feature_columns(train_df: pl.DataFrame, metadata_root: Path, include_station: bool) -> list[str]:
-    feature_json = metadata_root / "feature_columns.json"
-
-    raw_cols = None
-    if feature_json.exists():
-        payload = json.loads(feature_json.read_text())
-
-        if isinstance(payload, list):
-            raw_cols = payload
-        elif isinstance(payload, dict):
-            raw_cols = payload.get("feature_columns")
-        else:
-            raw_cols = None
-
-    if raw_cols is None:
-        raw_cols = [c for c in train_df.columns if c not in DROP_FEATURE_COLS and c not in ID_COLS]
-
-    cols = [c for c in raw_cols if c in train_df.columns]
-
-    if not include_station:
-        cols = [c for c in cols if c != "station"]
-
-    leakage_like = [
-        c for c in cols
-        if ("target" in c.lower()) or ("t_plus" in c.lower()) or ("future" in c.lower())
-    ]
-    if leakage_like:
-        raise ValueError(f"Potential leakage columns detected in feature set: {leakage_like}")
-
+def load_feature_columns(path: Path) -> list[str]:
+    data = json.loads(path.read_text())
+    if isinstance(data, dict) and "feature_columns" in data:
+        cols = data["feature_columns"]
+    elif isinstance(data, list):
+        cols = data
+    else:
+        raise ValueError(f"Unsupported feature columns JSON format: {path}")
     if not cols:
-        raise ValueError(
-            "No usable feature columns found after intersecting metadata with train parquet columns."
-        )
-
-    return cols
+        raise ValueError("No feature columns found.")
+    return list(cols)
 
 
-def split_feature_types(df: pd.DataFrame, feature_cols: list[str]) -> tuple[list[str], list[str]]:
-    numeric_cols = []
-    categorical_cols = []
-    for col in feature_cols:
-        if pd.api.types.is_numeric_dtype(df[col]):
-            numeric_cols.append(col)
+def load_reduced_feature_columns(args: argparse.Namespace) -> list[str] | None:
+    cols: list[str] | None = None
+
+    if args.reduced_features_json is not None:
+        data = json.loads(args.reduced_features_json.read_text())
+        if isinstance(data, dict):
+            if "feature_columns" in data:
+                cols = list(data["feature_columns"])
+            elif "features" in data:
+                cols = list(data["features"])
+            else:
+                raise ValueError(f"Unsupported reduced feature JSON format: {args.reduced_features_json}")
+        elif isinstance(data, list):
+            cols = list(data)
         else:
-            categorical_cols.append(col)
-    return numeric_cols, categorical_cols
+            raise ValueError(f"Unsupported reduced feature JSON format: {args.reduced_features_json}")
 
+    elif args.reduced_features_csv is not None:
+        df = pd.read_csv(args.reduced_features_csv)
+        if "feature" in df.columns:
+            cols = df["feature"].dropna().astype(str).tolist()
+        else:
+            cols = df.iloc[:, 0].dropna().astype(str).tolist()
 
-def build_pipeline(numeric_cols: list[str], categorical_cols: list[str], c_value: float, max_iter: int) -> Pipeline:
-    numeric_pipe = Pipeline(
-        steps=[
-            ("imputer", SimpleImputer(strategy="median")),
-            ("scaler", StandardScaler()),
-        ]
-    )
-
-    categorical_pipe = Pipeline(
-        steps=[
-            ("imputer", SimpleImputer(strategy="most_frequent")),
-            ("onehot", OneHotEncoder(handle_unknown="ignore")),
-        ]
-    )
-
-    preprocessor = ColumnTransformer(
-        transformers=[
-            ("num", numeric_pipe, numeric_cols),
-            ("cat", categorical_pipe, categorical_cols),
-        ],
-        remainder="drop",
-    )
-
-    model = LogisticRegression(
-        penalty="l2",
-        C=c_value,
-        solver="saga",
-        class_weight="balanced",
-        max_iter=max_iter,
-        n_jobs=1,
-        random_state=42,
-    )
-
-    return Pipeline(
-        steps=[
-            ("preprocessor", preprocessor),
-            ("model", model),
-        ]
-    )
-
-
-def confusion_counts(y_true: np.ndarray, y_pred: np.ndarray) -> tuple[int, int, int, int]:
-    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-    return int(tn), int(fp), int(fn), int(tp)
-
-
-def heidke_skill_score(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    tn, fp, fn, tp = confusion_counts(y_true, y_pred)
-    numerator = 2.0 * (tp * tn - fn * fp)
-    denominator = (tp + fn) * (fn + tn) + (tp + fp) * (fp + tn)
-    if denominator == 0:
-        return 0.0
-    return float(numerator / denominator)
-
-
-def safe_roc_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float | None:
-    if len(np.unique(y_true)) < 2:
+    if cols is None:
         return None
+
+    deduped = []
+    seen = set()
+    for c in cols:
+        if c not in seen:
+            deduped.append(c)
+            seen.add(c)
+
+    if args.top_k_features is not None:
+        deduped = deduped[: args.top_k_features]
+
+    if not deduped:
+        raise ValueError("Reduced feature list resolved to zero columns.")
+
+    return deduped
+
+
+def read_split(path: Path, n_rows: int | None = None) -> pl.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(path)
+    df = pl.read_parquet(path)
+    if n_rows is not None:
+        df = df.head(n_rows)
+    return df
+
+
+def resolve_feature_columns(
+    train_df: pl.DataFrame,
+    feature_cols: list[str],
+) -> list[str]:
+    available = set(train_df.columns)
+    keep = [c for c in feature_cols if c in available]
+    if not keep:
+        raise ValueError("No usable feature columns found in training split.")
+    return keep
+
+
+def to_pandas_xy(
+    df: pl.DataFrame,
+    target_col: str,
+    feature_cols: list[str],
+) -> tuple[pd.DataFrame, np.ndarray, pd.DataFrame]:
+    meta_cols = [c for c in ID_COLS if c in df.columns]
+    keep_cols = meta_cols + [target_col] + feature_cols
+    pdf = df.select(keep_cols).to_pandas()
+    X = pdf[feature_cols].copy()
+    y = pd.to_numeric(pdf[target_col], errors="coerce").fillna(0).astype(int).to_numpy()
+    meta = pdf[meta_cols].copy()
+    return X, y, meta
+
+
+def safe_roc_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    if len(np.unique(y_true)) < 2:
+        return float("nan")
     return float(roc_auc_score(y_true, y_prob))
 
 
-def brier_skill_score(y_true: np.ndarray, y_prob: np.ndarray, climatology_brier: float | None) -> float | None:
-    if climatology_brier is None or climatology_brier == 0:
-        return None
-    bs = float(brier_score_loss(y_true, y_prob))
-    return float(1.0 - (bs / climatology_brier))
+def safe_pr_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    if len(np.unique(y_true)) < 2:
+        return float("nan")
+    return float(average_precision_score(y_true, y_prob))
+
+
+def safe_log_loss(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    y_prob = np.clip(y_prob, 1e-8, 1 - 1e-8)
+    return float(log_loss(y_true, y_prob, labels=[0, 1]))
+
+
+def heidke_skill_score(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    numerator = 2 * (tp * tn - fp * fn)
+    denominator = ((tp + fn) * (fn + tn)) + ((tp + fp) * (fp + tn))
+    if denominator == 0:
+        return float("nan")
+    return float(numerator / denominator)
 
 
 def compute_metrics(
     y_true: np.ndarray,
     y_prob: np.ndarray,
     threshold: float,
-    climatology_brier: float | None,
-) -> dict:
-    y_pred = (y_prob >= threshold).astype(np.int8)
-    tn, fp, fn, tp = confusion_counts(y_true, y_pred)
+) -> dict[str, float]:
+    y_pred = (y_prob >= threshold).astype(int)
 
-    return {
-        "rows": int(len(y_true)),
+    metrics = {
         "threshold": float(threshold),
-        "event_rate_true": float(y_true.mean()) if len(y_true) else None,
-        "event_rate_pred": float(y_pred.mean()) if len(y_pred) else None,
-        "roc_auc": safe_roc_auc(y_true, y_prob),
-        "brier_score": float(brier_score_loss(y_true, y_prob)) if len(y_true) else None,
-        "brier_skill_score": brier_skill_score(y_true, y_prob, climatology_brier),
+        "rows": int(len(y_true)),
+        "event_rate": float(np.mean(y_true)),
+        "pred_rate": float(np.mean(y_pred)),
         "precision": float(precision_score(y_true, y_pred, zero_division=0)),
         "recall": float(recall_score(y_true, y_pred, zero_division=0)),
         "f1": float(f1_score(y_true, y_pred, zero_division=0)),
-        "hss": float(heidke_skill_score(y_true, y_pred)),
-        "tn": tn,
-        "fp": fp,
-        "fn": fn,
-        "tp": tp,
+        "f2": float(fbeta_score(y_true, y_pred, beta=2, zero_division=0)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        "pr_auc": safe_pr_auc(y_true, y_prob),
+        "roc_auc": safe_roc_auc(y_true, y_prob),
+        "brier": float(brier_score_loss(y_true, y_prob)),
+        "log_loss": safe_log_loss(y_true, y_prob),
+        "hss": heidke_skill_score(y_true, y_pred),
     }
 
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+    metrics.update(
+        {
+            "tn": int(tn),
+            "fp": int(fp),
+            "fn": int(fn),
+            "tp": int(tp),
+        }
+    )
+    return metrics
 
-def select_best_threshold(
+
+def select_threshold(
     y_true: np.ndarray,
     y_prob: np.ndarray,
-    climatology_brier: float | None,
-    grid_size: int,
-) -> tuple[float, dict]:
-    thresholds = np.linspace(0.10, 0.90, grid_size)
-    best_threshold = 0.5
-    best_metrics = None
+    metric_name: str,
+) -> tuple[float, pd.DataFrame]:
+    rows: list[dict[str, float]] = []
+    for thr in THRESHOLD_GRID:
+        rows.append(compute_metrics(y_true, y_prob, float(thr)))
 
-    for threshold in thresholds:
-        metrics = compute_metrics(y_true, y_prob, float(threshold), climatology_brier)
-        if best_metrics is None:
-            best_threshold = float(threshold)
-            best_metrics = metrics
-            continue
+    grid_df = pd.DataFrame(rows).sort_values(
+        by=[metric_name, "pr_auc", "recall"],
+        ascending=[False, False, False],
+        na_position="last",
+    ).reset_index(drop=True)
 
-        if metrics["hss"] > best_metrics["hss"]:
-            best_threshold = float(threshold)
-            best_metrics = metrics
-        elif metrics["hss"] == best_metrics["hss"]:
-            if (metrics["roc_auc"] or -np.inf) > (best_metrics["roc_auc"] or -np.inf):
-                best_threshold = float(threshold)
-                best_metrics = metrics
-
-    return best_threshold, best_metrics
+    best_thr = float(grid_df.iloc[0]["threshold"])
+    return best_thr, grid_df
 
 
-def load_climatology_briers(model_root: Path) -> dict[str, float | None]:
-    path = Path("data/models/climatology/climatology_baseline.json")
-    if not path.exists():
-        return {"val": None, "test": None}
-    payload = json.loads(path.read_text())
-    return {
-        "val": payload.get("brier_reference_val"),
-        "test": payload.get("brier_reference_test"),
-    }
+def build_pipeline(C: float, solver: str, class_weight: str | None) -> Pipeline:
+    cw = None if class_weight in ("none", "None", "", None) else class_weight
+    return Pipeline(
+        steps=[
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            (
+                "model",
+                LogisticRegression( # using l2 regularization default
+                    C=C,
+                    solver=solver,
+                    class_weight=cw,
+                    max_iter=1000,
+                    random_state=42,
+                ),
+            ),
+        ]
+    )
 
 
-def get_feature_names(fitted_pipeline: Pipeline, numeric_cols: list[str], categorical_cols: list[str]) -> list[str]:
-    preprocessor: ColumnTransformer = fitted_pipeline.named_steps["preprocessor"]
-    feature_names = []
 
-    if numeric_cols:
-        feature_names.extend(numeric_cols)
+def fit_model_grid(
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    X_val: pd.DataFrame,
+    y_val: np.ndarray,
+    c_grid: list[float],
+    solver: str,
+    class_weight: str,
+    threshold_metric: str,
+) -> tuple[Pipeline, dict, pd.DataFrame]:
+    trial_rows: list[dict[str, float]] = []
+    best = None
+    best_pipe = None
 
-    if categorical_cols:
-        onehot = preprocessor.named_transformers_["cat"].named_steps["onehot"]
-        cat_names = list(onehot.get_feature_names_out(categorical_cols))
-        feature_names.extend(cat_names)
+    for C in c_grid:
+        pipe = build_pipeline(C=C, solver=solver, class_weight=class_weight)
+        pipe.fit(X_train, y_train)
 
-    return feature_names
+        val_prob = pipe.predict_proba(X_val)[:, 1]
+        best_thr, thr_df = select_threshold(y_val, val_prob, threshold_metric)
+        val_metrics = compute_metrics(y_val, val_prob, best_thr)
+
+        row = {
+            "C": float(C),
+            "threshold": float(best_thr),
+            **{f"val_{k}": v for k, v in val_metrics.items() if k not in {"tn", "fp", "fn", "tp"}},
+            "val_tn": val_metrics["tn"],
+            "val_fp": val_metrics["fp"],
+            "val_fn": val_metrics["fn"],
+            "val_tp": val_metrics["tp"],
+        }
+        trial_rows.append(row)
+
+        score = (
+            val_metrics[threshold_metric],
+            val_metrics["pr_auc"] if not np.isnan(val_metrics["pr_auc"]) else -np.inf,
+            val_metrics["hss"] if not np.isnan(val_metrics["hss"]) else -np.inf,
+        )
+        if best is None or score > best["score"]:
+            best = {
+                "score": score,
+                "C": float(C),
+                "threshold": float(best_thr),
+                "val_metrics": val_metrics,
+                "threshold_grid": thr_df,
+            }
+            best_pipe = pipe
+
+    trial_df = pd.DataFrame(trial_rows).sort_values(
+        by=[f"val_{threshold_metric}", "val_pr_auc", "val_hss"],
+        ascending=[False, False, False],
+        na_position="last",
+    ).reset_index(drop=True)
+
+    assert best is not None and best_pipe is not None
+    return best_pipe, best, trial_df
 
 
-def save_pickle(path: Path, obj, force: bool) -> None:
-    if path.exists() and not force:
-        raise FileExistsError(f"Refusing to overwrite existing file: {path}")
-    with path.open("wb") as f:
-        pickle.dump(obj, f)
+def save_predictions(
+    meta: pd.DataFrame,
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    threshold: float,
+    out_path: Path,
+) -> None:
+    pred_df = meta.copy()
+    pred_df["y_true"] = y_true.astype(int)
+    pred_df["y_prob"] = y_prob.astype(float)
+    pred_df["y_pred"] = (y_prob >= threshold).astype(int)
+    pred_df.to_parquet(out_path, index=False)
 
 
-def save_json(path: Path, payload: dict, force: bool) -> None:
-    if path.exists() and not force:
-        raise FileExistsError(f"Refusing to overwrite existing file: {path}")
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+def save_coefficients(
+    pipe: Pipeline,
+    feature_cols: list[str],
+    out_path: Path,
+) -> pd.DataFrame:
+    model: LogisticRegression = pipe.named_steps["model"]
+    coef = model.coef_.ravel()
+    coef_df = pd.DataFrame(
+        {
+            "feature": feature_cols,
+            "coefficient": coef,
+            "abs_coefficient": np.abs(coef),
+            "direction": np.where(coef >= 0, "positive", "negative"),
+        }
+    ).sort_values("abs_coefficient", ascending=False)
+    coef_df.to_csv(out_path, index=False)
+    return coef_df
+
+
+def validate_binary_labels(y: np.ndarray, split_name: str, target_col: str) -> None:
+    unique = set(np.unique(y).tolist())
+    if not unique.issubset({0, 1}):
+        raise ValueError(f"{target_col} {split_name} split contains non-binary labels: {sorted(unique)}")
+    if len(unique) < 2:
+        print(f"[warn] {target_col} {split_name} split has only one class: {sorted(unique)}")
+
+
+def resolve_targets(args: argparse.Namespace) -> list[str]:
+    if args.targets:
+        bad = [t for t in args.targets if t not in TARGET_COLS]
+        if bad:
+            raise ValueError(f"Unsupported targets requested: {bad}")
+        return list(args.targets)
+    return list(TARGET_COLS)
 
 
 def main() -> None:
     args = parse_args()
 
-    ensure_dir(args.model_dir)
-    ensure_dir(args.report_dir)
-    ensure_dir(args.report_dir / "metrics")
+    meta_dir = args.data_root / DEFAULT_METADATA_DIRNAME
+    feature_json = args.feature_columns_json or (meta_dir / "feature_columns.json")
+    all_feature_cols = load_feature_columns(feature_json)
+    reduced_feature_cols = load_reduced_feature_columns(args)
+    targets = resolve_targets(args)
 
-    train_df_pl = load_split(args.input_root / "train.parquet")
-    val_df_pl = load_split(args.input_root / "val.parquet")
-    test_df_pl = load_split(args.input_root / "test.parquet")
+    ensure_dir(args.output_root)
 
-    feature_cols = load_feature_columns(train_df_pl, args.metadata_root, args.include_station)
-    feature_cols = apply_feature_view(feature_cols, args.feature_view)
-    print(f"Feature view: {args.feature_view}  ({len(feature_cols)} features)")
+    all_summary_rows: list[dict] = []
 
-    train_df = train_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
-    val_df   = val_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
-    test_df  = test_df_pl.select(ID_COLS + [TARGET_COL] + feature_cols).to_pandas()
+    for target_col in targets:
+        target_dir = args.data_root / target_col
+        train_path = target_dir / TRAIN_FILE
+        val_path = target_dir / VAL_FILE
+        test_path = target_dir / TEST_FILE
 
-    if args.train_sample_n > 0 and args.train_sample_n < len(train_df):
-        original_n = len(train_df)
-        train_df = stratified_sample_train(train_df, TARGET_COL, args.train_sample_n)
-        print(f"Training subsample: {len(train_df):,} / {original_n:,} rows (stratified)")
+        output_root = args.output_root / target_col
+        model_dir = output_root / "artifacts"
+        metrics_dir = output_root / "metrics"
+        preds_dir = output_root / "predictions"
 
-    X_train = train_df[feature_cols].copy()
-    X_val = val_df[feature_cols].copy()
-    X_test = test_df[feature_cols].copy()
+        if output_root.exists() and not args.force:
+            print(f"[info] output exists: {output_root}")
 
-    y_train = train_df[TARGET_COL].astype(int).to_numpy()
-    y_val = val_df[TARGET_COL].astype(int).to_numpy()
-    y_test = test_df[TARGET_COL].astype(int).to_numpy()
+        ensure_dir(model_dir)
+        ensure_dir(metrics_dir)
+        ensure_dir(preds_dir)
 
-    numeric_cols, categorical_cols = split_feature_types(X_train, feature_cols)
-    climatology_briers = load_climatology_briers(args.model_dir)
+        train_df = read_split(train_path, args.max_train_rows)
+        val_df = read_split(val_path, args.max_val_rows)
+        test_df = read_split(test_path, args.max_test_rows)
 
-    best = None
+        requested_features = reduced_feature_cols if reduced_feature_cols is not None else all_feature_cols
+        feature_view = "reduced_features" if reduced_feature_cols is not None else "all_features"
+        feature_cols = resolve_feature_columns(train_df, requested_features)
 
-    for c_value in args.c_grid:
-        pipeline = build_pipeline(numeric_cols, categorical_cols, float(c_value), args.max_iter)
-        pipeline.fit(X_train, y_train)
+        X_train, y_train, meta_train = to_pandas_xy(train_df, target_col, feature_cols)
+        X_val, y_val, meta_val = to_pandas_xy(val_df, target_col, feature_cols)
+        X_test, y_test, meta_test = to_pandas_xy(test_df, target_col, feature_cols)
 
-        val_prob = pipeline.predict_proba(X_val)[:, 1]
-        best_threshold, val_metrics = select_best_threshold(
-            y_val, val_prob, climatology_briers["val"], args.threshold_grid_size
+        validate_binary_labels(y_train, "train", target_col)
+        validate_binary_labels(y_val, "val", target_col)
+        validate_binary_labels(y_test, "test", target_col)
+
+        model, best, trial_df = fit_model_grid(
+            X_train=X_train,
+            y_train=y_train,
+            X_val=X_val,
+            y_val=y_val,
+            c_grid=args.c_grid,
+            solver=args.solver,
+            class_weight=args.class_weight,
+            threshold_metric=args.threshold_metric,
         )
 
-        record = {
-            "C": float(c_value),
-            "pipeline": pipeline,
-            "val_prob": val_prob,
-            "best_threshold": best_threshold,
+        best_threshold = float(best["threshold"])
+        train_prob = model.predict_proba(X_train)[:, 1]
+        val_prob = model.predict_proba(X_val)[:, 1]
+        test_prob = model.predict_proba(X_test)[:, 1]
+
+        train_metrics = compute_metrics(y_train, train_prob, best_threshold)
+        val_metrics = compute_metrics(y_val, val_prob, best_threshold)
+        test_metrics = compute_metrics(y_test, test_prob, best_threshold)
+
+        save_predictions(meta_train, y_train, train_prob, best_threshold, preds_dir / "train_predictions.parquet")
+        save_predictions(meta_val, y_val, val_prob, best_threshold, preds_dir / "val_predictions.parquet")
+        save_predictions(meta_test, y_test, test_prob, best_threshold, preds_dir / "test_predictions.parquet")
+
+        coef_df = save_coefficients(model, feature_cols, metrics_dir / "coefficients.csv")
+        trial_df.to_csv(metrics_dir / "hyperparameter_trials.csv", index=False)
+        best["threshold_grid"].to_csv(metrics_dir / "validation_threshold_grid.csv", index=False)
+
+        summary_df = pd.DataFrame(
+            [
+                {"split": "train", **train_metrics},
+                {"split": "val", **val_metrics},
+                {"split": "test", **test_metrics},
+            ]
+        )
+        summary_df.to_csv(metrics_dir / "metrics_summary.csv", index=False)
+
+        with open(model_dir / "model.pkl", "wb") as f:
+            pickle.dump(model, f)
+
+        model_config = {
+            "model": "logistic_regression",
+            "target_col": target_col,
+            "feature_view": feature_view,
+            "feature_count": len(feature_cols),
+            "features": feature_cols,
+            "selected_C": float(best["C"]),
+            "selected_threshold": best_threshold,
+            "threshold_metric": args.threshold_metric,
+            "solver": args.solver,
+            "class_weight": args.class_weight,
+            "max_train_rows": args.max_train_rows,
+            "max_val_rows": args.max_val_rows,
+            "max_test_rows": args.max_test_rows,
+            "train_metrics": train_metrics,
             "val_metrics": val_metrics,
+            "test_metrics": test_metrics,
+            "top_coefficients": coef_df.head(25).to_dict(orient="records"),
         }
+        (model_dir / "model_config.json").write_text(json.dumps(model_config, indent=2, default=str))
 
-        if best is None or record["val_metrics"]["hss"] > best["val_metrics"]["hss"]:
-            best = record
-        elif record["val_metrics"]["hss"] == best["val_metrics"]["hss"]:
-            if (record["val_metrics"]["roc_auc"] or -np.inf) > (best["val_metrics"]["roc_auc"] or -np.inf):
-                best = record
-
-    best_pipeline = best["pipeline"]
-    best_C = best["C"]
-    best_threshold = best["best_threshold"]
-
-    val_prob = best_pipeline.predict_proba(X_val)[:, 1]
-    test_prob = best_pipeline.predict_proba(X_test)[:, 1]
-
-    val_metrics = compute_metrics(y_val, val_prob, best_threshold, climatology_briers["val"])
-    test_metrics = compute_metrics(y_test, test_prob, best_threshold, climatology_briers["test"])
-
-    val_pred = pl.DataFrame(
-        {
-            "timestamp": val_df["timestamp"],
-            "target_time": val_df["target_time"],
-            "station": val_df["station"],
-            TARGET_COL: y_val,
-            "y_prob": val_prob,
-            "y_pred": (val_prob >= best_threshold).astype(np.int8),
-            "split": ["val"] * len(val_df),
-            "model": ["logistic_regression"] * len(val_df),
-        }
-    )
-
-    test_pred = pl.DataFrame(
-        {
-            "timestamp": test_df["timestamp"],
-            "target_time": test_df["target_time"],
-            "station": test_df["station"],
-            TARGET_COL: y_test,
-            "y_prob": test_prob,
-            "y_pred": (test_prob >= best_threshold).astype(np.int8),
-            "split": ["test"] * len(test_df),
-            "model": ["logistic_regression"] * len(test_df),
-        }
-    )
-
-    model_path = args.model_dir / "model.pkl"
-    config_path = args.model_dir / "model_config.json"
-    coeffs_path = args.report_dir / "coefficients.csv"
-    val_pred_path = args.report_dir / "val_predictions.parquet"
-    test_pred_path = args.report_dir / "test_predictions.parquet"
-    metrics_summary_path = args.report_dir / "metrics" / "metrics_summary.csv"
-    metrics_json_path = args.report_dir / "metrics" / "metrics.json"
-
-    existing = [
-        p
-        for p in [
-            model_path,
-            config_path,
-            coeffs_path,
-            val_pred_path,
-            test_pred_path,
-            metrics_summary_path,
-            metrics_json_path,
-        ]
-        if p.exists()
-    ]
-    if existing and not args.force:
-        raise FileExistsError(
-            "One or more output files already exist. Re-run with --force to overwrite:\n"
-            + "\n".join(str(p) for p in existing)
+        all_summary_rows.append(
+            {
+                "target": target_col,
+                "feature_view": feature_view,
+                "feature_count": len(feature_cols),
+                "selected_C": float(best["C"]),
+                "selected_threshold": best_threshold,
+                "train_event_rate": train_metrics["event_rate"],
+                "val_event_rate": val_metrics["event_rate"],
+                "test_event_rate": test_metrics["event_rate"],
+                "train_f2": train_metrics["f2"],
+                "val_f2": val_metrics["f2"],
+                "test_f2": test_metrics["f2"],
+                "val_pr_auc": val_metrics["pr_auc"],
+                "test_pr_auc": test_metrics["pr_auc"],
+                "val_roc_auc": val_metrics["roc_auc"],
+                "test_roc_auc": test_metrics["roc_auc"],
+                "val_brier": val_metrics["brier"],
+                "test_brier": test_metrics["brier"],
+            }
         )
 
-    save_pickle(model_path, best_pipeline, args.force)
+        print(
+            f"[ok] {target_col} | feature_view={feature_view} | "
+            f"features={len(feature_cols)} | C={best['C']} | threshold={best_threshold:.2f} | "
+            f"val_f2={val_metrics['f2']:.6f} | test_f2={test_metrics['f2']:.6f}"
+        )
 
-    feature_names = get_feature_names(best_pipeline, numeric_cols, categorical_cols)
-    coefficients = best_pipeline.named_steps["model"].coef_[0]
-    coef_df = pl.DataFrame(
-        {
-            "feature": feature_names,
-            "coefficient": coefficients,
-            "abs_coefficient": np.abs(coefficients),
-        }
-    ).sort("abs_coefficient", descending=True)
-    coef_df.write_csv(coeffs_path)
+        del meta_train  # quiet unused-variable concern in some editors
 
-    val_pred.write_parquet(val_pred_path)
-    test_pred.write_parquet(test_pred_path)
+    summary_out = pd.DataFrame(all_summary_rows).sort_values("target").reset_index(drop=True)
+    summary_out.to_csv(args.output_root / "summary_metrics.csv", index=False)
 
-    metrics_rows = [
-        {"model": "logistic_regression", "split": "val", "C": best_C, **val_metrics},
-        {"model": "logistic_regression", "split": "test", "C": best_C, **test_metrics},
-    ]
-    pl.DataFrame(metrics_rows).write_csv(metrics_summary_path)
+    run_config = {
+        "model": "logistic_regression",
+        "data_root": str(args.data_root),
+        "targets": targets,
+        "feature_columns_json": str(feature_json),
+        "reduced_features_json": str(args.reduced_features_json) if args.reduced_features_json else None,
+        "reduced_features_csv": str(args.reduced_features_csv) if args.reduced_features_csv else None,
+        "top_k_features": args.top_k_features,
+        "c_grid": args.c_grid,
+        "threshold_metric": args.threshold_metric,
+        "solver": args.solver,
+        "class_weight": args.class_weight,
+        "max_train_rows": args.max_train_rows,
+        "max_val_rows": args.max_val_rows,
+        "max_test_rows": args.max_test_rows,
+    }
+    (args.output_root / "run_config.json").write_text(json.dumps(run_config, indent=2, default=str))
 
-    save_json(
-        config_path,
-        {
-            "model": "logistic_regression",
-            "solver": "saga",
-            "penalty": "l2",
-            "class_weight": "balanced",
-            "feature_view": args.feature_view,
-            "selected_C": best_C,
-            "selected_threshold": best_threshold,
-            "numeric_features": numeric_cols,
-            "categorical_features": categorical_cols,
-            "all_feature_columns": feature_cols,
-        },
-        args.force,
-    )
-
-    save_json(
-        metrics_json_path,
-        {
-            "model": "logistic_regression",
-            "selected_C": best_C,
-            "selected_threshold": best_threshold,
-            "val_metrics": {"C": best_C, **val_metrics},
-            "test_metrics": {"C": best_C, **test_metrics},
-        },
-        args.force,
-    )
-
-    print("Done.")
-    print(f"Selected C: {best_C:.6f}")
-    print(f"Selected threshold: {best_threshold:.6f}")
-    print(f"Validation HSS: {val_metrics['hss']:.6f}")
-    print(f"Test HSS: {test_metrics['hss']:.6f}")
+    print("\nDone.")
+    print(f"Targets evaluated: {len(targets)}")
+    print(f"Artifacts: {args.output_root}")
 
 
 if __name__ == "__main__":
     main()
+
 

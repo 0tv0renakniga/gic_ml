@@ -1,32 +1,4 @@
 #!/usr/bin/env python3
-"""
-* **Description:** Predict a constant event probability equal to the training-period event rate for all validation and test rows.
-* **Model:** Climatology baseline
-* probabilistic constant baseline
-* no learned parameters beyond training base rate
-* **Model Reasoning:** Required reference model for Brier Skill Score because BSS is defined relative to climatology. Also provides a calibration floor for probabilistic forecasts.
-* **Expected Input**
-* `data/ml/classification/{train,val,test}.parquet`
-* **Expected Output**
-* `data/models/climatology`
-* `data/reports/models/climatology`
-* **Evaluation Metric**
-* Brier Score
-* Brier Skill Score reference
-* ROC AUC, expected near 0.5 for constant score handling
-* Precision/Recall only as a diagnostic if thresholded
-* **Success Criteria**
-* Serve as the denominator/reference for Brier Skill Score
-* Provide a simple probabilistic floor that all trained classifiers should improve on
-* **Script TODO**
-* Load ML-ready classification train/val/test splits
-* Compute training-set base event rate only from the train split
-* Predict constant probability for validation and test rows
-* Optionally derive a constant class prediction using a documented threshold
-* Save predictions and metrics
-* Export climatology Brier Score and base rate for downstream comparison
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -34,36 +6,48 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import polars as pl
 from sklearn.metrics import (
+    average_precision_score,
+    balanced_accuracy_score,
     brier_score_loss,
     confusion_matrix,
     f1_score,
+    fbeta_score,
+    log_loss,
     precision_score,
     recall_score,
     roc_auc_score,
 )
 
+DEFAULT_DATA_ROOT = Path("data/ml/standardized")
+DEFAULT_OUTPUT_ROOT = Path("data/reports/models/climatology")
 
-DEFAULT_INPUT_ROOT = Path("data/ml/classification")
-DEFAULT_MODEL_DIR = Path("data/models/climatology")
-DEFAULT_REPORT_DIR = Path("data/reports/models/climatology")
-TARGET_COL = "y_event_t_plus_60"
-ID_COLS = ["timestamp", "target_time", "station"]
+TARGET_COLS = [
+    "target_geq_p95_30m",
+    "target_geq_p99_30m",
+    "target_geq_p95_60m",
+    "target_geq_p99_60m",
+    "target_geq_p95_120m",
+    "target_geq_p99_120m",
+]
+
+ID_COLS = ["timestamp", "station", "year", "month", "yyyymm"]
+THRESHOLD_GRID = np.round(np.arange(0.05, 0.951, 0.05), 2)
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Climatology baseline for one-hour-ahead event classification."
+        description="Climatology baseline for standardized binary classification targets."
     )
-    parser.add_argument("--input-root", type=Path, default=DEFAULT_INPUT_ROOT)
-    parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
-    parser.add_argument("--report-dir", type=Path, default=DEFAULT_REPORT_DIR)
+    parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
     parser.add_argument(
-        "--threshold",
-        type=float,
-        default=0.5,
-        help="Threshold used to convert constant probabilities into class predictions.",
+        "--targets",
+        nargs="*",
+        default=None,
+        help="Optional subset of targets to evaluate.",
     )
     parser.add_argument("--force", action="store_true", help="Overwrite existing outputs.")
     return parser.parse_args()
@@ -73,137 +57,217 @@ def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def load_split(path: Path) -> pl.DataFrame:
+def read_split(task_dir: Path, split: str) -> pl.DataFrame:
+    path = task_dir / f"{split}.parquet"
     if not path.exists():
-        raise FileNotFoundError(f"Missing split file: {path}")
-    df = pl.read_parquet(path)
+        raise FileNotFoundError(path)
+    return pl.read_parquet(path)
 
-    required = set(ID_COLS + [TARGET_COL])
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(f"Missing required columns in {path}: {sorted(missing)}")
 
-    return df
+def choose_targets(requested: list[str] | None) -> list[str]:
+    if not requested:
+        return TARGET_COLS
+    bad = sorted(set(requested) - set(TARGET_COLS))
+    if bad:
+        raise ValueError(f"Unknown targets requested: {bad}")
+    return requested
 
 
 def heidke_skill_score(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-    numerator = 2.0 * (tp * tn - fn * fp)
-    denominator = (tp + fn) * (fn + tn) + (tp + fp) * (fp + tn)
+    numerator = 2 * (tp * tn - fp * fn)
+    denominator = ((tp + fn) * (fn + tn)) + ((tp + fp) * (fp + tn))
     if denominator == 0:
-        return 0.0
+        return float("nan")
     return numerator / denominator
 
 
-def safe_roc_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float | None:
-    if len(np.unique(y_true)) < 2:
-        return None
+def safe_roc_auc(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    if np.unique(y_true).size < 2:
+        return float("nan")
     return float(roc_auc_score(y_true, y_prob))
 
 
-def evaluate_predictions(df: pl.DataFrame, threshold: float, split_name: str, base_rate: float) -> tuple[pl.DataFrame, dict]:
-    y_true = df[TARGET_COL].cast(pl.Int8).to_numpy()
-    y_prob = np.full(shape=len(df), fill_value=base_rate, dtype=np.float64)
-    y_pred = (y_prob >= threshold).astype(np.int8)
+def safe_log_loss(y_true: np.ndarray, y_prob: np.ndarray) -> float:
+    y_prob = np.clip(y_prob, 1e-9, 1.0 - 1e-9)
+    return float(log_loss(y_true, y_prob, labels=[0, 1]))
 
-    pred_df = df.select(ID_COLS + [TARGET_COL]).with_columns(
-        [
-            pl.Series("y_prob", y_prob),
-            pl.Series("y_pred", y_pred),
-            pl.lit(split_name).alias("split"),
-            pl.lit("climatology").alias("model"),
-        ]
+
+def compute_classification_metrics(
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    threshold: float,
+) -> dict[str, float]:
+    y_pred = (y_prob >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+
+    return {
+        "threshold": float(threshold),
+        "rows": int(len(y_true)),
+        "event_rate": float(np.mean(y_true)),
+        "pred_rate": float(np.mean(y_pred)),
+        "precision": float(precision_score(y_true, y_pred, zero_division=0)),
+        "recall": float(recall_score(y_true, y_pred, zero_division=0)),
+        "f1": float(f1_score(y_true, y_pred, zero_division=0)),
+        "f2": float(fbeta_score(y_true, y_pred, beta=2, zero_division=0)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        "pr_auc": float(average_precision_score(y_true, y_prob)),
+        "roc_auc": safe_roc_auc(y_true, y_prob),
+        "brier": float(brier_score_loss(y_true, y_prob)),
+        "log_loss": safe_log_loss(y_true, y_prob),
+        "hss": float(heidke_skill_score(y_true, y_pred)),
+        "tn": int(tn),
+        "fp": int(fp),
+        "fn": int(fn),
+        "tp": int(tp),
+    }
+
+
+def select_threshold(y_true: np.ndarray, y_prob: np.ndarray, metric_name: str = "f2") -> tuple[float, pd.DataFrame]:
+    rows = []
+    for thr in THRESHOLD_GRID:
+        rows.append(compute_classification_metrics(y_true, y_prob, float(thr)))
+    grid_df = pd.DataFrame(rows).sort_values(
+        by=[metric_name, "pr_auc", "recall"],
+        ascending=[False, False, False],
+    ).reset_index(drop=True)
+    return float(grid_df.iloc[0]["threshold"]), grid_df
+
+
+def save_classification_predictions(
+    df: pd.DataFrame,
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    threshold: float,
+    out_path: Path,
+    target_col: str,
+) -> None:
+    out = df.copy()
+    out[target_col] = y_true.astype(int)
+    out["y_prob"] = y_prob.astype(float)
+    out["y_pred"] = (y_prob >= threshold).astype(int)
+    out.to_parquet(out_path, index=False)
+
+
+def evaluate_target(
+    data_root: Path,
+    output_root: Path,
+    target_col: str,
+) -> dict:
+    target_dir = data_root / target_col
+    out_root = output_root / target_col
+    metrics_dir = out_root / "metrics"
+    preds_dir = out_root / "predictions"
+    ensure_dir(metrics_dir)
+    ensure_dir(preds_dir)
+
+    train_df = read_split(target_dir, "train").to_pandas()
+    val_df = read_split(target_dir, "val").to_pandas()
+    test_df = read_split(target_dir, "test").to_pandas()
+
+    train_prob = float(pd.to_numeric(train_df[target_col], errors="coerce").mean())
+
+    y_val = pd.to_numeric(val_df[target_col], errors="coerce").astype(int).to_numpy()
+    y_test = pd.to_numeric(test_df[target_col], errors="coerce").astype(int).to_numpy()
+
+    val_prob = np.full(len(val_df), train_prob, dtype=float)
+    test_prob = np.full(len(test_df), train_prob, dtype=float)
+
+    best_threshold, threshold_grid = select_threshold(y_val, val_prob, metric_name="f2")
+    val_metrics = compute_classification_metrics(y_val, val_prob, best_threshold)
+    test_metrics = compute_classification_metrics(y_test, test_prob, best_threshold)
+
+    save_classification_predictions(
+        val_df[[c for c in ID_COLS if c in val_df.columns]],
+        y_val,
+        val_prob,
+        best_threshold,
+        preds_dir / "val_predictions.parquet",
+        target_col,
+    )
+    save_classification_predictions(
+        test_df[[c for c in ID_COLS if c in test_df.columns]],
+        y_test,
+        test_prob,
+        best_threshold,
+        preds_dir / "test_predictions.parquet",
+        target_col,
     )
 
-    metrics = {
+    threshold_grid.to_csv(metrics_dir / "validation_threshold_grid.csv", index=False)
+
+    summary_df = pd.concat(
+        [
+            pd.DataFrame([{"target": target_col, "split": "val", **val_metrics}]),
+            pd.DataFrame([{"target": target_col, "split": "test", **test_metrics}]),
+        ],
+        ignore_index=True,
+    )
+    summary_df.to_csv(metrics_dir / "metrics_summary.csv", index=False)
+
+    config = {
         "model": "climatology",
-        "split": split_name,
-        "rows": int(len(df)),
-        "base_rate_train": float(base_rate),
-        "threshold": float(threshold),
-        "event_rate_true": float(y_true.mean()) if len(y_true) else None,
-        "event_rate_pred": float(y_pred.mean()) if len(y_pred) else None,
-        "brier_score": float(brier_score_loss(y_true, y_prob)) if len(y_true) else None,
-        "roc_auc": safe_roc_auc(y_true, y_prob),
-        "precision": float(precision_score(y_true, y_pred, zero_division=0)) if len(y_true) else None,
-        "recall": float(recall_score(y_true, y_pred, zero_division=0)) if len(y_true) else None,
-        "f1": float(f1_score(y_true, y_pred, zero_division=0)) if len(y_true) else None,
-        "hss": float(heidke_skill_score(y_true, y_pred)) if len(y_true) else None,
+        "target": target_col,
+        "train_event_rate": train_prob,
+        "selected_threshold": best_threshold,
+        "val_metrics": val_metrics,
+        "test_metrics": test_metrics,
     }
-    return pred_df, metrics
+    (out_root / "model_config.json").write_text(json.dumps(config, indent=2, default=str))
 
-
-def save_json(path: Path, payload: dict, force: bool) -> None:
-    if path.exists() and not force:
-        raise FileExistsError(f"Refusing to overwrite existing file: {path}")
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    return {
+        "target": target_col,
+        "train_event_rate": train_prob,
+        "selected_threshold": best_threshold,
+        "val_f2": val_metrics["f2"],
+        "test_f2": test_metrics["f2"],
+        "val_pr_auc": val_metrics["pr_auc"],
+        "test_pr_auc": test_metrics["pr_auc"],
+        "val_brier": val_metrics["brier"],
+        "test_brier": test_metrics["brier"],
+    }
 
 
 def main() -> None:
     args = parse_args()
+    ensure_dir(args.output_root)
 
-    ensure_dir(args.model_dir)
-    ensure_dir(args.report_dir)
-    ensure_dir(args.report_dir / "metrics")
+    targets = choose_targets(args.targets)
+    rows = []
 
-    train_df = load_split(args.input_root / "train.parquet")
-    val_df = load_split(args.input_root / "val.parquet")
-    test_df = load_split(args.input_root / "test.parquet")
+    for target_col in targets:
+        result = evaluate_target(
+            data_root=args.data_root,
+            output_root=args.output_root,
+            target_col=target_col,
+        )
+        rows.append(result)
+        print(
+            f"[ok] {target_col} | "
+            f"train_event_rate={result['train_event_rate']:.6f} | "
+            f"threshold={result['selected_threshold']:.2f} | "
+            f"val_f2={result['val_f2']:.6f} | "
+            f"test_f2={result['test_f2']:.6f}"
+        )
 
-    y_train = train_df[TARGET_COL].cast(pl.Int8).to_numpy()
-    if len(y_train) == 0:
-        raise ValueError("Training split is empty.")
-    base_rate = float(y_train.mean())
+    summary_df = pd.DataFrame(rows)
+    summary_df.to_csv(args.output_root / "all_targets_summary.csv", index=False)
 
-    val_pred_df, val_metrics = evaluate_predictions(val_df, args.threshold, "val", base_rate)
-    test_pred_df, test_metrics = evaluate_predictions(test_df, args.threshold, "test", base_rate)
+    run_config = {
+        "model": "climatology",
+        "data_root": str(args.data_root),
+        "output_root": str(args.output_root),
+        "targets": targets,
+        "threshold_grid": THRESHOLD_GRID.tolist(),
+    }
+    (args.output_root / "run_config.json").write_text(json.dumps(run_config, indent=2, default=str))
 
-    val_pred_path = args.report_dir / "val_predictions.parquet"
-    test_pred_path = args.report_dir / "test_predictions.parquet"
-    metrics_json_path = args.report_dir / "metrics" / "metrics.json"
-    summary_csv_path = args.report_dir / "metrics" / "metrics_summary.csv"
-    baseline_json_path = args.model_dir / "climatology_baseline.json"
-
-    if (val_pred_path.exists() or test_pred_path.exists() or metrics_json_path.exists() or baseline_json_path.exists()) and not args.force:
-        raise FileExistsError("One or more output files already exist. Re-run with --force to overwrite.")
-
-    val_pred_df.write_parquet(val_pred_path)
-    test_pred_df.write_parquet(test_pred_path)
-
-    metrics_rows = [val_metrics, test_metrics]
-    pl.DataFrame(metrics_rows).write_csv(summary_csv_path)
-
-    save_json(
-        metrics_json_path,
-        {
-            "model": "climatology",
-            "train_base_rate": base_rate,
-            "threshold": args.threshold,
-            "val_metrics": val_metrics,
-            "test_metrics": test_metrics,
-        },
-        force=True,
-    )
-
-    save_json(
-        baseline_json_path,
-        {
-            "model": "climatology",
-            "train_base_rate": base_rate,
-            "brier_reference_val": val_metrics["brier_score"],
-            "brier_reference_test": test_metrics["brier_score"],
-            "threshold": args.threshold,
-        },
-        force=args.force,
-    )
-
-    print("Done.")
-    print(f"Train base rate: {base_rate:.6f}")
-    print(f"Validation predictions: {val_pred_path}")
-    print(f"Test predictions: {test_pred_path}")
-    print(f"Metrics summary: {summary_csv_path}")
-    print(f"Baseline reference: {baseline_json_path}")
+    print("\nDone.")
+    print(f"Targets evaluated: {len(targets)}")
+    print(f"Artifacts: {args.output_root}")
 
 
 if __name__ == "__main__":
     main()
+
+
